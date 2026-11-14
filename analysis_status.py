@@ -1,6 +1,6 @@
 # analysis_status.py - Records which parts of an analysis ran, failed or were incomplete
 #
-# Many parts of the disk analysis can fail or cover only part of the data (an unreadable
+# Many parts of the disk and memory analysis can fail or cover only part of the data (an unreadable
 # file, a log that is cut at a size limit, a missing library, ...). Logging such events is
 # not enough: the person reading the report would not see them and an empty result would
 # look like "nothing found". Every stage therefore reports into one AnalysisStatus object
@@ -39,10 +39,12 @@ _SEVERITY_RANK = {PENDING: 0, OK: 1, SKIPPED: 2, PARTIAL: 3, NOT_RUN: 4, FAILED:
 class AnalysisStatus:
     """Collects the status of every analysis stage together with the reasons."""
 
-    def __init__(self):
+    def __init__(self, labels=None):
+        """labels: ordered {stage key: display name}; the disk stages by default."""
+        self._labels = labels or STAGE_LABELS
         self._stages = OrderedDict(
             (key, {'status': PENDING, 'problems': OrderedDict(), 'reason': None})
-            for key in STAGE_LABELS
+            for key in self._labels
         )
 
     def _stage(self, key):
@@ -107,7 +109,7 @@ class AnalysisStatus:
         for key, stage in self._stages.items():
             stages.append({
                 'stage': key,
-                'name': STAGE_LABELS.get(key, key),
+                'name': self._labels.get(key, key),
                 'status': stage['status'],
                 'reason': stage['reason'],
                 'problems': [dict(p) for p in stage['problems'].values()],

@@ -98,8 +98,8 @@ With `--output csv` the problems are written to stderr so that stdout stays vali
 Memory analysis uses Volatility 3 and currently targets selected Windows and
 Linux memory artifacts. The available results depend on the detected operating
 system and the Volatility plugins that can be run for the image. Windows
-analysis includes system information, sessions, processes, network connections,
-and loaded DLLs. Linux analysis includes processes, a process tree, network
+analysis includes system information, processes (including processes that already
+exited), network connections, and command lines and console history. Linux analysis includes processes, a process tree, network
 sockets, loaded kernel modules, and recovered Bash history when the required
 kernel symbols and memory structures are available. Recovered Bash commands
 are checked for suspicious patterns such as reverse shells, download-and-execute
@@ -123,6 +123,14 @@ The memory summary never reports a failed analysis as a clean one. The
 
 `plugin_summary` shows how many plugins succeeded, failed or were skipped, and
 `plugin_errors` lists every failure with its reason.
+
+The table output starts with an `ANALYSIS COMPLETENESS` section that lists every part
+of the analysis (process list, network connections, command history, ...) with its
+status. Limits of a particular run, such as console history not being supported for the
+Windows version in the dump, are printed as a note under the suspicious commands.
+Suspicious processes are listed with children directly below their parent; threads and
+handles of processes that already exited are shown as `-`. Suspicious network
+connections include the protocol and the connection state.
 
 ```bash
 # Analyze memory dump (auto-detect OS)
@@ -156,7 +164,7 @@ uv run python main.py eventlog Security.evtx --output csv
 uv run python main.py eventlog Security.evtx --output table
 ```
 
-### Text Log Analysis (Linux/Mac)
+### Text Log Analysis (Linux)
 
 The text log command supports the authentication and system log patterns
 implemented in `log_analyzer.py`, such as `auth.log` and `syslog`.

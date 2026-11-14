@@ -7,7 +7,10 @@ import sys
 import json
 import re
 import traceback
+from collections import OrderedDict
 from pathlib import Path
+
+from analysis_status import AnalysisStatus
 
 logger = logging.getLogger(__name__)
 
@@ -359,14 +362,19 @@ def group_suspicious_commands(findings):
     for group in groups.values():
         hits = group.pop('_hits')
         # One command matching N rules produced N records per history line.
-        group['records'] = max(1, hits // max(1, len(group['reasons'])))
-        # Per-PID breakdown: how many records carry which timestamp
         n_reasons = max(1, len(group['reasons']))
+        group['found_records'] = max(1, hits // n_reasons)
+        # Per-PID breakdown. The same history entry can be found several times in the
+        # memory of one process, so records with the same PID and the same timestamp
+        # are counted once. Without a timestamp (Windows) repeated records cannot be
+        # told apart from commands that were really entered twice, so they are kept.
         by_pid = {}
         for (pid, time), count in group.pop('_pid_times').items():
+            found = max(1, count // n_reasons)
             by_pid.setdefault(pid, []).append(
-                {'time': time, 'count': max(1, count // n_reasons)}
+                {'time': time, 'count': 1 if time else found, 'found': found}
             )
+        group['records'] = sum(e['count'] for entries in by_pid.values() for e in entries)
         group['by_pid'] = [
             {'pid': pid, 'times': sorted(entries, key=lambda e: e['time'])}
             for pid, entries in sorted(by_pid.items(), key=lambda kv: str(kv[0]))
@@ -397,10 +405,33 @@ SECTION_PLUGINS = {
     'process_tree': ('linux.pstree.PsTree',),
     'hidden_processes': ('windows.psscan.PsScan',),
     'network': ('windows.netscan.NetScan', 'linux.sockstat.Sockstat'),
-    'modules': ('windows.dlllist.DllList', 'linux.lsmod.Lsmod'),
+    'modules': ('linux.lsmod.Lsmod',),
     'commands': ('windows.cmdline.CmdLine', 'windows.cmdscan.CmdScan',
                  'windows.consoles.Consoles', 'linux.bash.Bash'),
 }
+
+# Parts of the memory analysis as shown in ANALYSIS COMPLETENESS: (key, label, plugins).
+# The status of a part is derived from the status of its plugins.
+MEMORY_STAGES = {
+    'windows': (
+        ('system_info', 'System information', ('windows.info.Info',)),
+        ('processes', 'Process list', ('windows.pslist.PsList',)),
+        ('hidden_processes', 'Hidden process scan', ('windows.psscan.PsScan',)),
+        ('network', 'Network connections', ('windows.netscan.NetScan',)),
+        ('commands', 'Command history', ('windows.cmdline.CmdLine', 'windows.cmdscan.CmdScan',
+                                          'windows.consoles.Consoles', 'windows.commands')),
+    ),
+    'linux': (
+        ('processes', 'Process list', ('linux.pslist.PsList',)),
+        ('process_tree', 'Process tree', ('linux.pstree.PsTree',)),
+        ('network', 'Network connections', ('linux.sockstat.Sockstat',)),
+        ('modules', 'Kernel modules', ('linux.lsmod.Lsmod',)),
+        ('commands', 'Shell history', ('linux.bash.Bash',)),
+    ),
+}
+
+MAX_ERROR_EXAMPLE = 160
+
 
 # Fragments of Volatility errors that mean "this dump does not match the
 # selected OS / the required symbol table or layer could not be built".
@@ -443,6 +474,37 @@ def sections_not_analysed(results):
         if 'failed' in states and 'ok' not in states:
             missing.append(section)
     return missing
+
+
+def build_analysis_status(results):
+    """Per-part completeness of the memory analysis (same structure as for disk images).
+
+    A part is "ok" when its plugins ran, "partial" when only some of them ran,
+    "failed" when none of them ran, "skipped" when they do not apply to this system
+    version and "not_run" when they were never attempted.
+    """
+    stages = MEMORY_STAGES.get(results.get('os_type'), ())
+    status = AnalysisStatus(labels=OrderedDict((key, label) for key, label, _ in stages))
+    plugin_status = results.get('plugin_status', {})
+    errors = {e.get('plugin'): e.get('error', '') for e in results.get('plugin_errors', [])}
+
+    for key, _label, plugins in stages:
+        states = {plugin: plugin_status[plugin] for plugin in plugins if plugin in plugin_status}
+        ok = [p for p, state in states.items() if state == 'ok']
+        failed = [p for p, state in states.items() if state == 'failed']
+        status.start(key)
+        if not states:
+            status.not_run(key, "Volatility plugin was not run")
+            continue
+        for plugin in failed:
+            reason = ' '.join(errors.get(plugin, '').split())[:MAX_ERROR_EXAMPLE]
+            if ok:
+                status.partial(key, f"Plugin {plugin} failed; part of this section is missing", reason or None)
+            else:
+                status.failed(key, f"Plugin {plugin} failed", reason or None)
+        if not ok and not failed:
+            status.skipped(key, "Not supported for this version of the system")
+    return status.to_dict()
 
 
 def assess_analysis(results, os_forced=False, memory_file=None):
@@ -521,10 +583,12 @@ def assess_analysis(results, os_forced=False, memory_file=None):
         )
     else:
         results['status'] = STATUS_COMPLETED
-        results['status_message'] = (
-            f"All {attempted} plugins ran successfully. A section with zero findings "
-            "means the checks ran and nothing matched."
-        )
+    if (os_type == 'linux' and results.get('plugin_status', {}).get('linux.bash.Bash') == 'ok'
+            and not results.get('shell_history')):
+        results.setdefault('notes', []).append(
+            "No shell history was recovered; linux.bash reads only the memory of running "
+            "bash processes (other shells and history files are not covered).")
+    results['analysis_status'] = build_analysis_status(results)
     return results
 
 
@@ -963,7 +1027,6 @@ def analyze_windows_memory(memory_file):
     results = {
         'os_type': 'windows',
         'hostname': None,
-        'logged_in_users': [],
         'processes': [],
         'network_connections': [],
         'network_statistics': {
@@ -980,8 +1043,7 @@ def analyze_windows_memory(memory_file):
         'suspicious_commands': [],
         'shell_history': [],
         'plugin_errors': [],
-        'notes': [],
-        'loaded_modules': []
+        'notes': []
     }
     
     ctx, automagics = setup_volatility_context(memory_file)
@@ -1011,78 +1073,6 @@ def analyze_windows_memory(memory_file):
         record_plugin_error(results, 'windows.info.Info', e)
     else:
         record_plugin_ok(results, 'windows.info.Info')
-    
-    try:
-        # Extract logged-in users (Windows Sessions)
-        logger.info("Extracting user sessions...")
-        from volatility3.plugins.windows import sessions
-        import re
-        
-        plugin = plugins.construct_plugin(ctx, automagic.choose_automagic(automagics, sessions.Sessions), sessions.Sessions, 'plugins', None, None)
-        treegrid = plugin.run()
-        
-        user_set = set()
-        if hasattr(treegrid, '_generator'):
-            for _, item in treegrid._generator:
-                if len(item) > 0:
-                    for field in item:
-                        field_str = str(clean_value(field))
-                        
-                        # Skip empty, None, or null values
-                        if not field_str or field_str in ['None', 'N/A', '', 'null']:
-                            continue
-                        
-                        # Skip hex addresses (start with 0x)
-                        if field_str.startswith('0x'):
-                            continue
-                        
-                        # Skip pure numbers (PIDs, etc.)
-                        if field_str.isdigit():
-                            continue
-                        
-                        # Skip timestamps (contains date/time patterns)
-                        if re.match(r'\d{4}-\d{2}-\d{2}', field_str):  # ISO date format
-                            continue
-                        
-                        # Skip process names (ends with .exe, .ex, or has period at end)
-                        if field_str.endswith('.exe') or field_str.endswith('.ex') or field_str.endswith('.'):
-                            continue
-                        
-                        # Skip strings that look like truncated process names
-                        # e.g., SearchFilterHo, VGAuthService
-                        if re.search(r'[a-z][A-Z]', field_str): 
-                            continue
-                        
-                        # Accept only valid username patterns:
-                        # 1. DOMAIN\username format (e.g., NT AUTHORITY\LOCAL SERVICE)
-                        # 2. MACHINE/user format (e.g., WIN-PC/hacker)
-                        # 3. Well-known system accounts: System, Console
-                        # 4. Simple usernames starting with letter
-                        
-                        if '\\' in field_str:
-                            # DOMAIN\username format - validate it has letters and spaces/uppercase
-                            if re.search(r'[a-zA-Z]', field_str):
-                                user_set.add(field_str)
-                        elif '/' in field_str and re.search(r'[a-zA-Z]', field_str):
-                            # WORKGROUP/MACHINE$ or MACHINE/username format
-                            user_set.add(field_str)
-                        elif field_str in ['System', 'Console']:
-                            # Well-known system accounts
-                            user_set.add(field_str)
-                        elif re.match(r'^[a-zA-Z][a-zA-Z0-9_\-@]+$', field_str) and len(field_str) <= 30:
-                            # Simple username: starts with letter, alphanumeric + _ - @, no periods
-                            # Reduced length to 30 to avoid service names
-                            user_set.add(field_str)
-        
-        results['logged_in_users'] = sorted(list(user_set))
-        if results['logged_in_users']:
-            logger.info(f"Found {len(results['logged_in_users'])} logged-in users")
-        
-    except Exception as e:
-        logger.debug(f"User session extraction failed: {type(e).__name__}: {e}")
-        record_plugin_error(results, 'windows.sessions.Sessions', e)
-    else:
-        record_plugin_ok(results, 'windows.sessions.Sessions')
     
     try:
         # Process list
@@ -1191,6 +1181,9 @@ def analyze_windows_memory(memory_file):
                             'type': 'network',
                             'pid': conn_info['pid'],
                             'remote': f"{foreign_addr}:{foreign_port}",
+                            'protocol': conn_info['protocol'],
+                            'state': conn_info['state'],
+                            'owner': conn_info['owner'],
                             'reason': 'Unusual port connection'
                         })
         
@@ -1231,39 +1224,6 @@ def analyze_windows_memory(memory_file):
     else:
         record_plugin_ok(results, 'windows.netscan.NetScan')
     
-    try:
-        # Loaded modules/DLLs (limited to first 50 for performance)
-        logger.info("Extracting loaded modules...")
-        from volatility3.plugins.windows import dlllist
-        plugin = plugins.construct_plugin(ctx, automagic.choose_automagic(automagics, dlllist.DllList), dlllist.DllList, 'plugins', None, None)
-        treegrid = plugin.run()
-        
-        count = 0
-        if hasattr(treegrid, '_generator'):
-            for level, item in treegrid._generator:
-                if count >= 50:  # Limit results
-                    break
-                # DllList columns: PID, Process, Base, Size, Name, Path, LoadTime, File output
-                module_info = {
-                    'pid': clean_value(item[0]) if len(item) > 0 else 0,
-                    'process': str(clean_value(item[1])) if len(item) > 1 else '',
-                    'base': hex(clean_value(item[2])) if len(item) > 2 and clean_value(item[2]) else '0x0',
-                    'size': clean_value(item[3]) if len(item) > 3 else 0,
-                    'name': str(clean_value(item[4])) if len(item) > 4 else '',
-                    'path': str(clean_value(item[5])) if len(item) > 5 else ''
-                }
-                results['loaded_modules'].append(module_info)
-                count += 1
-        
-        logger.info(f"Found {len(results['loaded_modules'])} loaded modules")
-        
-    except Exception as e:
-        logger.debug(f"Module extraction failed: {type(e).__name__}: {e}")
-        logger.debug(traceback.format_exc())
-        record_plugin_error(results, 'windows.dlllist.DllList', e)
-    else:
-        record_plugin_ok(results, 'windows.dlllist.DllList')
-
     try:
         logger.info("Running psscan...")
         extract_windows_hidden_processes(ctx, automagics, results)
@@ -1484,6 +1444,9 @@ def analyze_linux_memory(memory_file):
                         'type': 'network',
                         'pid': connection['pid'],
                         'remote': remote,
+                        'protocol': connection['protocol'],
+                        'state': connection['state'],
+                        'owner': connection['owner'],
                         'reason': 'Unusual port connection'
                     })
 
@@ -1669,7 +1632,7 @@ def analyze_memory_dump(memory_file, os_type=None):
         results = analyze_linux_memory(memory_file)
     else:
         return {
-            'error': 'Could not determine OS type. Please specify with --os-type',
+            'error': 'Could not determine OS type.',
             'os_type': 'unknown'
         }
     

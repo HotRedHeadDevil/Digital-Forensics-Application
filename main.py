@@ -46,12 +46,13 @@ def build_memory_summary(analysis_data, filepath):
         summary = {
             "analysis_type": "memory_dump",
             "input_file": filepath,
-            "file_size_mb": analysis_data.get('file_size_mb', 0),
+            "file_size_mb": analysis_data.get('file_size_mb'),
             "os_forced": analysis_data.get('os_forced', False),
             "status": "error",
             "error": analysis_data.get("error") or analysis_data.get("status_message"),
         }
-        for key in ('os_mismatch_warning', 'next_step', 'plugin_summary', 'plugin_errors'):
+        for key in ('os_mismatch_warning', 'next_step', 'plugin_summary', 'plugin_errors',
+                    'analysis_status'):
             if analysis_data.get(key):
                 summary[key] = analysis_data[key]
         return summary
@@ -66,10 +67,10 @@ def build_memory_summary(analysis_data, filepath):
         "os_type": analysis_data.get('os_type', 'unknown'),
         "os_forced": analysis_data.get('os_forced', False),
         "hostname": analysis_data.get('hostname'),
-        "logged_in_users": analysis_data.get('logged_in_users', []),
         "status": status,
         "status_message": analysis_data.get('status_message'),
         "next_step": analysis_data.get('next_step'),
+        "analysis_status": analysis_data.get('analysis_status'),
         "plugin_summary": analysis_data.get('plugin_summary', {}),
         "sections_not_analysed": analysis_data.get('sections_not_analysed', []),
         "process_count": _count_or_none(analysis_data, 'processes', 'processes'),
@@ -87,7 +88,6 @@ def build_memory_summary(analysis_data, filepath):
         "suspicious": analysis_data.get('suspicious_processes', []),
         "suspicious_findings": analysis_data.get('suspicious_items', []),
         "suspicious_command_findings": analysis_data.get('suspicious_commands', []),
-        "modules": analysis_data.get('loaded_modules', []),
         "kernel_modules": analysis_data.get('kernel_modules', []),
         "shell_history": analysis_data.get('shell_history', []),
         "plugin_errors": analysis_data.get('plugin_errors', []),
@@ -143,6 +143,10 @@ def memory(filepath, os_type, output):
 
     summary = build_memory_summary(analysis_data, filepath)
     print_output(summary, format_type=output)
+
+    # CSV lists only processes, so problems of the analysis go to stderr
+    if output.lower() == 'csv':
+        _print_incomplete_warnings(summary.get('analysis_status'))
 
     # A failed analysis must be distinguishable from a clean one in scripts too
     if summary["status"] == "error":

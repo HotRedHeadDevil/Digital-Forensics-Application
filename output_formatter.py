@@ -206,10 +206,7 @@ def _format_command_findings(findings):
         from memory_analyzer import group_suspicious_commands
         findings = group_suspicious_commands(findings)
 
-    total_records = sum(f.get('records', 1) for f in findings)
-    lines = ["-" * 110,
-             f"SUSPICIOUS COMMANDS ({len(findings)} unique, {total_records} records)",
-             "-" * 110]
+    lines = ["-" * 110, "SUSPICIOUS COMMANDS", "-" * 110]
 
     for f in sorted(findings, key=lambda f: -_SEVERITY_RANK.get(f.get('severity'), 0)):
         lines.append(f"[{f.get('severity', 'unknown').upper()}] {f.get('command', '')}")
@@ -221,7 +218,8 @@ def _format_command_findings(findings):
             lines.append(f"    Source : {'; '.join(f['sources'])}")
         if f.get('by_pid'):
             for entry in f['by_pid']:
-                parts = [f"{t['time']} ({t['count']}x)" if t['time'] else f"({t['count']}x)"
+                parts = [(f"{t['time']} ({t['count']}x)" if t['count'] > 1 else t['time'])
+                         if t['time'] else f"{t['count']}x"
                          for t in entry['times']]
                 lines.append(f"    PID {str(entry['pid']):<6}: " + parts[0])
                 for part in parts[1:]:
@@ -231,140 +229,6 @@ def _format_command_findings(findings):
             lines.append(f"    PIDs   : {pids}")
             for i, t in enumerate(f.get('times', [])):
                 lines.append(f"    {'Times' if i == 0 else '':<7}: {t}")
-        lines.append("")
-    return lines
-
-
-def _format_linux_network(data):
-    """Summarise Linux sockets; list only inet sockets worth reading."""
-    conns = data.get('network') or []
-    if not conns:
-        return []
-
-    def family(c):
-        fam = (c.get('family') or '').upper()
-        if fam:
-            return fam
-        # Older results without family: guess from the address shape
-        return 'AF_INET' if ('.' in str(c.get('local_addr', '')) and '/' not in str(c.get('local_addr', ''))) else 'OTHER'
-
-    inet = [c for c in conns if family(c) in ('AF_INET', 'AF_INET6')]
-    by_family = {}
-    for c in conns:
-        by_family[family(c)] = by_family.get(family(c), 0) + 1
-
-    lines = ["-" * 110, "NETWORK CONNECTIONS", "-" * 110,
-             f"Total sockets: {len(conns)}  (" +
-             ", ".join(f"{k}: {v}" for k, v in sorted(by_family.items(), key=lambda kv: -kv[1])) + ")"]
-
-    stats = data.get('network_statistics', {})
-    lines.append(f"Established: {stats.get('established_connections', 0)}   "
-                 f"Listening: {stats.get('listening_ports', 0)}")
-    top_ips = stats.get('top_remote_ips') or []
-    if top_ips:
-        lines.append("Top remote IPs: " + ", ".join(f"{i['ip']} ({i['count']})" for i in top_ips[:5]))
-    lines.append("")
-
-    if not inet:
-        lines.append("No TCP/UDP (AF_INET/AF_INET6) sockets found; "
-                     "Unix and netlink sockets omitted (see JSON output).")
-        lines.append("")
-        return lines
-
-    pid_to_name = {p.get('pid'): p.get('name', '?') for p in data.get('processes', [])}
-    lines.append(f"{'Proto':<7} {'Local Address':<26} {'Foreign Address':<26} {'State':<13} {'PID':<7} Process")
-    lines.append("-" * 110)
-    limit = 40
-    for c in inet[:limit]:
-        local = f"{c.get('local_addr', '')}:{c.get('local_port', '')}"
-        foreign = f"{c.get('foreign_addr', '')}:{c.get('foreign_port', '')}"
-        name = c.get('owner') or pid_to_name.get(c.get('pid'), '')
-        lines.append(f"{str(c.get('protocol', ''))[:6]:<7} {local[:25]:<26} {foreign[:25]:<26} "
-                     f"{str(c.get('state', ''))[:12]:<13} {str(c.get('pid', '')):<7} {name}")
-    if len(inet) > limit:
-        lines.append(f"... and {len(inet) - limit} more TCP/UDP sockets")
-    lines.append(f"(Unix/netlink sockets omitted: {len(conns) - len(inet)}; use --output json)")
-    lines.append("")
-    return lines
-
-
-def _format_linux_processes(data):
-    """List user-space processes as a tree; hide kernel threads (children of kthreadd)."""
-    procs = data.get('processes') or []
-    if not procs:
-        return []
-
-    by_pid = {p.get('pid'): p for p in procs}
-    kernel = {p['pid'] for p in procs if p.get('pid') == 2 or p.get('ppid') == 2}
-    user = [p for p in procs if p.get('pid') not in kernel]
-
-    lines = ["-" * 110, f"PROCESSES ({len(user)} user-space, {len(kernel)} kernel threads hidden)", "-" * 110]
-
-    children = {}
-    for p in user:
-        children.setdefault(p.get('ppid'), []).append(p)
-    user_pids = {p['pid'] for p in user}
-    roots = [p for p in user if p.get('ppid') not in user_pids or p.get('ppid') == p.get('pid')]
-
-    suspicious = {s.get('pid') for s in data.get('suspicious') or []}
-    lines.append(f"{'PID':<8} {'PPID':<8} Name")
-    lines.append("-" * 110)
-
-    shown = 0
-    limit = 80
-    seen = set()
-
-    def walk(p, depth):
-        nonlocal shown
-        if p['pid'] in seen or shown >= limit:
-            return
-        seen.add(p['pid'])
-        mark = '  <-- suspicious name' if p['pid'] in suspicious else ''
-        lines.append(f"{str(p['pid']):<8} {str(p.get('ppid', '')):<8} {'  ' * depth}{p.get('name', '?')}{mark}")
-        shown += 1
-        for child in sorted(children.get(p['pid'], []), key=lambda c: c['pid']):
-            walk(child, depth + 1)
-
-    for root in sorted(roots, key=lambda p: p['pid']):
-        walk(root, 0)
-    if len(user) > shown:
-        lines.append(f"... and {len(user) - shown} more processes (use JSON output for complete list)")
-    lines.append("")
-    return lines
-
-
-def _format_generic_network(data):
-    """Original flat network table (Windows)."""
-    lines = []
-    if data.get('network'):
-        lines += ["-" * 110, "NETWORK CONNECTIONS", "-" * 110]
-        lines.append(f"{'Protocol':<10} {'Local Address':<25} {'Foreign Address':<25} {'State':<15} {'PID':<8}")
-        lines.append("-" * 110)
-        for conn in data['network'][:30]:
-            protocol = str(conn.get('protocol', 'Unknown'))[:9]
-            local = f"{conn.get('local_addr', '')}:{conn.get('local_port', 0)}"[:24]
-            foreign = f"{conn.get('foreign_addr', '')}:{conn.get('foreign_port', 0)}"[:24]
-            state = str(conn.get('state', 'N/A'))[:14]
-            lines.append(f"{protocol:<10} {local:<25} {foreign:<25} {state:<15} {conn.get('pid', 0):<8}")
-        if len(data['network']) > 30:
-            lines.append(f"\n... and {len(data['network']) - 30} more connections")
-        lines.append("")
-    return lines
-
-
-def _format_generic_processes(data):
-    """Original flat process table (Windows)."""
-    lines = []
-    if data.get('processes'):
-        lines += ["-" * 110, "RUNNING PROCESSES (First 30)", "-" * 110]
-        lines.append(f"{'PID':<8} {'PPID':<8} {'Name':<40} {'Threads':<10} {'Handles':<10}")
-        lines.append("-" * 110)
-        for proc in data['processes'][:30]:
-            lines.append(f"{proc.get('pid', 0) or 0:<8} {proc.get('ppid', 0) or 0:<8} "
-                         f"{str(proc.get('name', 'Unknown'))[:39]:<40} "
-                         f"{proc.get('threads', 0) or 0:<10} {proc.get('handles', 0) or 0:<10}")
-        if len(data['processes']) > 30:
-            lines.append(f"\n... and {len(data['processes']) - 30} more processes (use JSON output for complete list)")
         lines.append("")
     return lines
 
@@ -383,6 +247,13 @@ def _format_plugin_errors(data):
 def _fmt_count(value):
     """Counts are None when the section was not analysed (distinct from 0)."""
     return "NOT ANALYSED" if value is None else str(value)
+
+
+def _count_or_not_analysed(data, key, section):
+    """Length of a list in the result, or NOT ANALYSED when its plugin failed (not 0)."""
+    if _not_analysed(data, section):
+        return _fmt_count(None)
+    return str(len(data.get(key, [])))
 
 
 def _not_analysed(data, section):
@@ -405,6 +276,46 @@ def _format_analysis_problem(data):
     return lines
 
 
+def _order_by_parent(processes):
+    """Order suspicious processes so that every child follows its parent.
+
+    Returns (process, depth) pairs. A process whose parent is not in the list
+    starts a new group; groups and siblings are ordered by PID.
+    """
+    by_pid = {p.get('pid'): p for p in processes}
+    children = {}
+    roots = []
+    for proc in processes:
+        parent = proc.get('ppid')
+        if parent in by_pid and parent != proc.get('pid'):
+            children.setdefault(parent, []).append(proc)
+        else:
+            roots.append(proc)
+    ordered, seen = [], set()
+
+    def visit(proc, depth):
+        if id(proc) in seen:
+            return
+        seen.add(id(proc))
+        ordered.append((proc, depth))
+        for child in sorted(children.get(proc.get('pid'), []), key=lambda p: p.get('pid') or 0):
+            visit(child, depth + 1)
+
+    for proc in sorted(roots, key=lambda p: p.get('pid') or 0):
+        visit(proc, 0)
+    for proc in processes:  # parent loops (A -> B -> A) have no root; keep them anyway
+        visit(proc, 0)
+    return ordered
+
+
+def _proc_count(proc, key):
+    """Thread/handle count; '-' when unknown or when the process already exited (psscan reports 0)."""
+    value = proc.get(key)
+    if value is None or (value == 0 and proc.get('exited')):
+        return '-'
+    return str(value)
+
+
 def format_memory_table(data):
     """Format memory dump analysis as ASCII table.
     
@@ -421,7 +332,8 @@ def format_memory_table(data):
     output.append("MEMORY DUMP ANALYSIS SUMMARY")
     output.append("=" * 110)
     output.append(f"Input File: {data.get('input_file', 'N/A')}")
-    output.append(f"File Size: {data.get('file_size_mb', 0):.2f} MB")
+    if data.get('file_size_mb') is not None:
+        output.append(f"File Size: {data['file_size_mb']:.2f} MB")
     if data.get('status') != 'error':
         output.append(f"OS Type: {data.get('os_type', 'Unknown').upper()}")
     output.append(f"Status: {data.get('status', 'N/A')}")
@@ -441,7 +353,6 @@ def format_memory_table(data):
         if not summary and data.get('error'):
             output.append(f"Error: {data['error']}")
         output.append("")
-        output.extend(_format_plugin_errors(data))
         output.append("=" * 110)
         return '\n'.join(output)
 
@@ -452,8 +363,6 @@ def format_memory_table(data):
         output.extend(_format_analysis_problem(data))
         output.append("-" * 110)
         output.append("")
-    elif data.get('status_message'):
-        output.append(data['status_message'])
 
     # Check for OS mismatch warning (partial results only; errors printed above)
     if data.get('status') != 'partial' and data.get('os_mismatch_warning'):
@@ -464,24 +373,17 @@ def format_memory_table(data):
         output.append("-" * 110)
         output.append("")
 
+    output.append("")
+    output.extend(_format_analysis_status(data))
+
     output.append(f"Total Processes: {_fmt_count(data.get('process_count', 0))}")
     output.append(f"Network Connections: {_fmt_count(data.get('network_connections', 0))}")
-    output.append(f"Suspicious Findings: {data.get('suspicious_items', 0)}"
-                  + (" (incomplete)" if data.get('status') == 'partial' else ""))
-    unique_cmds = data.get('suspicious_commands', 0)
-    raw_cmds = data.get('suspicious_command_records', unique_cmds)
     if data.get('os_type', '').lower() == 'linux':
-        output.append(f"Process Tree Entries: {len(data.get('process_tree', []))}")
-        output.append(f"Kernel Modules: {len(data.get('kernel_modules', []))}")
-        output.append(f"Shell History Entries: {len(data.get('shell_history', []))}")
+        output.append(f"Process Tree Entries: {_count_or_not_analysed(data, 'process_tree', 'process_tree')}")
+        output.append(f"Kernel Modules: {_count_or_not_analysed(data, 'kernel_modules', 'modules')}")
+        output.append(f"Shell History Entries: {_count_or_not_analysed(data, 'shell_history', 'commands')}")
     else:
-        output.append(f"Command History Entries: {len(data.get('shell_history', []))}")
-    if unique_cmds is None:
-        output.append("Suspicious Commands: NOT ANALYSED")
-    else:
-        output.append(f"Suspicious Commands: {unique_cmds} unique ({raw_cmds} records)")
-    if data.get('plugin_errors'):
-        output.append(f"Plugin Errors: {len(data['plugin_errors'])}")
+        output.append(f"Command History Entries: {_count_or_not_analysed(data, 'shell_history', 'commands')}")
     output.append("")
     
     # Print suspicious findings if any
@@ -500,8 +402,10 @@ def format_memory_table(data):
             item_type = item.get('type', 'unknown').upper()
             if item_type == 'NETWORK':
                 pid = item.get('pid', '?')
-                process_name = pid_to_name.get(pid, 'Unknown')
-                output.append(f"  [{item_type}] PID {pid} ({process_name}) -> {item.get('remote', '?')} - {item.get('reason', '')}")
+                process_name = pid_to_name.get(pid) or item.get('owner') or 'Unknown'
+                connection = ', '.join(str(x) for x in (item.get('protocol'), item.get('state')) if x)
+                connection = f" [{connection}]" if connection else ""
+                output.append(f"  [{item_type}] PID {pid} ({process_name}) -> {item.get('remote', '?')}{connection} - {item.get('reason', '')}")
             else:
                 output.append(f"  [{item_type}] {item.get('reason', 'Unknown')}")
 
@@ -538,10 +442,11 @@ def format_memory_table(data):
         output.append(header)
         output.append("-" * 110)
 
-        for proc in data['suspicious'][:20]:  # Limit to first 20
-            row = f"{proc.get('pid') or 0:<8} {proc.get('ppid') or 0:<8} {str(proc.get('name', 'Unknown'))[:29]:<30}"
+        for proc, depth in _order_by_parent(data['suspicious'])[:20]:  # Limit to first 20
+            name = ('  ' * depth + str(proc.get('name', 'Unknown')))[:29]
+            row = f"{proc.get('pid') or 0:<8} {proc.get('ppid') or 0:<8} {name:<30}"
             if not linux_proc:
-                row += f" {proc.get('threads') or 0:<10} {proc.get('handles') or 0:<10}"
+                row += f" {_proc_count(proc, 'threads'):<10} {_proc_count(proc, 'handles'):<10}"
             row += " " + "; ".join(proc.get('reasons', []))
             output.append(row)
 
@@ -549,14 +454,6 @@ def format_memory_table(data):
             output.append(f"\n... and {len(data['suspicious']) - 20} more suspicious processes")
         output.append("")
     
-    is_linux = data.get('os_type', '').lower() == 'linux'
-    if is_linux:
-        output.extend(_format_linux_network(data))
-        output.extend(_format_linux_processes(data))
-    else:
-        output.extend(_format_generic_network(data))
-        output.extend(_format_generic_processes(data))
-
     output.extend(_format_plugin_errors(data))
 
     output.append("=" * 110)
@@ -990,7 +887,13 @@ def _format_analysis_status(data):
     if not info:
         return []
     overall = info.get('overall', 'complete')
-    title = "ANALYSIS COMPLETENESS: " + ("COMPLETE" if overall == 'complete' else "INCOMPLETE - read the problems below")
+    if overall == 'complete':
+        verdict = "COMPLETE"
+    elif data.get('status') == 'error':
+        verdict = "FAILED - nothing was analysed"
+    else:
+        verdict = "INCOMPLETE - read the problems below"
+    title = "ANALYSIS COMPLETENESS: " + verdict
     out = _section(title)
     for stage in info.get('stages', []):
         label = _STAGE_STATUS_LABELS.get(stage['status'], f"[{stage['status'].upper()}]")

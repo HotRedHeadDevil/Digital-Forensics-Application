@@ -11,7 +11,7 @@ MAX_HISTORY_READ = 1024 * 1024  # history files are read up to this size
 
 # The root account has its home outside /home (it is not found as a user profile),
 # but its shell history is one of the most interesting ones. Its files are read as user "root".
-ROOT_HOME_PREFIX = {'linux': '/root/', 'macos': '/var/root/'}
+ROOT_HOME_PREFIX = '/root/'
 
 
 def detect_os_type(fs):
@@ -21,7 +21,7 @@ def detect_os_type(fs):
         fs: PyTSK3 FS_Info object
         
     Returns:
-        str: OS type ('windows', 'linux', 'macos', 'unknown')
+        str: OS type ('windows', 'linux', 'unknown')
     """
     try:
         # Check for Windows indicators
@@ -44,33 +44,10 @@ def detect_os_type(fs):
         except Exception:
             pass
 
-        # Check for macOS indicators
-        try:
-            fs.open("/Applications")
-            # Double-check with another macOS-specific directory
-            try:
-                fs.open("/Library")
-                return 'macos'
-            except:
-                pass
-        except:
-            pass
-        
-        try:
-            fs.open("/System/Library")
-            return 'macos'
-        except:
-            pass
-        
         # Check for Linux indicators
         try:
             fs.open("/etc")
-            # Make sure it's not macOS (which also has /etc)
-            try:
-                fs.open("/Applications")
-                return 'macos'
-            except:
-                return 'linux'
+            return 'linux'
         except:
             pass
         
@@ -80,7 +57,7 @@ def detect_os_type(fs):
         except:
             pass
             
-        # A Users folder without any Linux/macOS layout points to a Windows data volume
+        # A Users folder without any Linux layout points to a Windows data volume
         try:
             fs.open("/Users")
             return 'windows'
@@ -103,7 +80,7 @@ def extract_hostname_linux(fs):
         str or None: Hostname if found
     """
     try:
-        # Try /etc/hostname (Linux and modern macOS)
+        # Try /etc/hostname
         file_obj = fs.open("/etc/hostname")
         if file_obj and file_obj.info.meta.size > 0:
             content = file_obj.read_random(0, min(file_obj.info.meta.size, 1024))
@@ -246,76 +223,6 @@ def extract_os_version_linux(fs):
     return os_info
 
 
-def enumerate_user_profiles_macos(fs, file_list):
-    """Enumerate macOS user profiles from /Users directory.
-    
-    Args:
-        fs: PyTSK3 FS_Info object
-        file_list: List of file metadata dictionaries
-        
-    Returns:
-        list: List of username strings
-    """
-    users = []
-    
-    # Find directories under /Users
-    for item in file_list:
-        if item['type'] == 'dir':
-            path = item['path']
-            
-            # Check for /Users/username pattern
-            if path.startswith('/Users/') and path.count('/') == 2:
-                username = item['name']
-                
-                # Skip system directories
-                system_dirs = ['Shared', 'Guest', '.localized']
-                if username not in system_dirs:
-                    users.append(username)
-                    logger.info(f"Found macOS user profile: {username}")
-    
-    return sorted(set(users))
-
-
-def extract_os_version_macos(fs):
-    """Extract macOS version from SystemVersion.plist.
-    
-    Args:
-        fs: PyTSK3 FS_Info object
-        
-    Returns:
-        dict: OS information (name, version, etc.)
-    """
-    os_info = {}
-    
-    try:
-        file_obj = fs.open("/System/Library/CoreServices/SystemVersion.plist")
-        if file_obj and file_obj.info.meta.size > 0:
-            content = file_obj.read_random(0, min(file_obj.info.meta.size, 8192))
-            text = content.decode('utf-8', errors='ignore')
-            
-            # Simple regex parsing of plist
-            product_name_match = re.search(r'<key>ProductName</key>\s*<string>([^<]+)</string>', text)
-            if product_name_match:
-                os_info['name'] = product_name_match.group(1)
-            
-            version_match = re.search(r'<key>ProductVersion</key>\s*<string>([^<]+)</string>', text)
-            if version_match:
-                os_info['version'] = version_match.group(1)
-            
-            build_match = re.search(r'<key>ProductBuildVersion</key>\s*<string>([^<]+)</string>', text)
-            if build_match:
-                os_info['build'] = build_match.group(1)
-            
-            if os_info.get('name'):
-                logger.info(f"Found macOS info: {os_info.get('name')} {os_info.get('version', '')}")
-            return os_info
-            
-    except Exception as e:
-        logger.debug(f"Could not read SystemVersion.plist: {e}")
-    
-    return os_info
-
-
 def extract_command_history(fs, file_list, os_type, user_profiles, status=None):
     """Extract command history from shell history files.
 
@@ -334,9 +241,9 @@ def extract_command_history(fs, file_list, os_type, user_profiles, status=None):
     report_start(status, 'command_history')
 
     # Define history file patterns based on OS
-    if os_type == 'linux' or os_type == 'macos':
+    if os_type == 'linux':
         history_files = ['.bash_history', '.zsh_history', '.history', '.sh_history']
-        home_root = '/Users' if os_type == 'macos' else '/home'
+        home_root = '/home'
     elif os_type == 'windows':
         # PowerShell history location
         history_files = ['ConsoleHost_history.txt']
@@ -369,7 +276,7 @@ def extract_command_history(fs, file_list, os_type, user_profiles, status=None):
                     user = username
                     break
 
-        if not user and os_type in ROOT_HOME_PREFIX and path.startswith(ROOT_HOME_PREFIX[os_type]):
+        if not user and os_type == 'linux' and path.startswith(ROOT_HOME_PREFIX):
             user = 'root'
 
         if not user:
@@ -558,26 +465,19 @@ def extract_system_intelligence(fs, file_list, status=None):
                                              extract_hostname_windows, None, fs)
         intelligence['user_profiles'] = _run_step(status, 'system_intelligence', "Listing user profiles",
                                                   enumerate_user_profiles_windows, [], fs, file_list)
-    elif os_type == 'macos':
-        intelligence['hostname'] = _run_step(status, 'system_intelligence', "Reading the hostname",
-                                             extract_hostname_linux, None, fs)  # macOS also uses /etc/hostname
-        intelligence['os_info'] = _run_step(status, 'system_intelligence', "Reading the OS version",
-                                            extract_os_version_macos, {}, fs)
-        intelligence['user_profiles'] = _run_step(status, 'system_intelligence', "Listing user profiles",
-                                                  enumerate_user_profiles_macos, [], fs, file_list)
 
     # Items that the code looked for but did not find (only reported for recognised systems)
-    if os_type in ('linux', 'macos'):
+    if os_type == 'linux':
         if not intelligence['hostname']:
             report_partial(status, 'system_intelligence', "Hostname not found (/etc/hostname missing or empty)")
         if not intelligence['os_info']:
             report_partial(status, 'system_intelligence',
-                           "OS name and version not found (/etc/os-release, /etc/lsb-release or SystemVersion.plist)")
+                           "OS name and version not found (/etc/os-release or /etc/lsb-release)")
     if os_type != 'unknown' and not intelligence['user_profiles']:
         report_partial(status, 'system_intelligence', "No user profiles found")
 
-    # Extract command history if users were found (on Linux/macOS also when only root exists)
-    if intelligence['user_profiles'] or os_type in ROOT_HOME_PREFIX:
+    # Extract command history if users were found (on Linux also when only root exists)
+    if intelligence['user_profiles'] or os_type == 'linux':
         logger.info("Extracting command history...")
         history_data = _run_step(status, 'command_history', "Reading command history",
                                  extract_command_history, {}, fs, file_list, os_type,

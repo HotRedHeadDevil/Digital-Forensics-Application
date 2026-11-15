@@ -203,7 +203,7 @@ def _format_command_findings(findings):
     reach the output.
     """
     if findings and 'pids' not in findings[0]:
-        from memory_analyzer import group_suspicious_commands
+        from suspicious_commands_rules import group_suspicious_commands
         findings = group_suspicious_commands(findings)
 
     lines = ["-" * 110, "SUSPICIOUS COMMANDS", "-" * 110]
@@ -376,6 +376,11 @@ def format_memory_table(data):
     output.append("")
     output.extend(_format_analysis_status(data))
 
+    os_info = data.get('os_info') or {}
+    if data.get('os_type', '').lower() == 'linux':
+        output.append(f"Kernel Version: {os_info.get('summary') or NOT_FOUND}")
+    else:
+        output.append(f"OS Version: {os_info.get('summary') or NOT_FOUND}")
     output.append(f"Total Processes: {_fmt_count(data.get('process_count', 0))}")
     output.append(f"Network Connections: {_fmt_count(data.get('network_connections', 0))}")
     if data.get('os_type', '').lower() == 'linux':
@@ -909,6 +914,7 @@ def _format_analysis_status(data):
     return out
 
 
+NOT_FOUND = "Information not found"
 MAX_YARA_PATHS = 10  # paths listed per rule in the table
 
 
@@ -919,8 +925,6 @@ def _format_disk_yara(data):
     out = _section("YARA SCAN")
     out.append(f"Files scanned: {yara.get('total_files_scanned', 0)}   "
                f"Files with matches: {yara.get('files_with_matches', 0)}")
-    if yara.get('files_skipped_system_folders'):
-        out.append(f"Not scanned (outside user-data folders such as /home, /tmp, /var/www, Users): {yara['files_skipped_system_folders']} files")
     out.append("")
     # Group by rule (finding type): one block per rule with the files it matched
     by_rule = {}
@@ -935,7 +939,9 @@ def _format_disk_yara(data):
     for name, entry in sorted(by_rule.items(),
                               key=lambda kv: (-order.get(kv[1]['rule']['severity'], 0), kv[0])):
         rule = entry['rule']
-        out.append(f"[{rule['severity'].upper()}] {name} - {rule['description']} ({len(entry['files'])} file(s))")
+        desc = f" - {rule['description']}" if rule['description'] else ""
+        src = f"  [rules: {rule['source']}]" if rule.get('source') else ""
+        out.append(f"[{rule['severity'].upper()}] {name}{desc} ({len(entry['files'])} file(s)){src}")
         shown = sorted(entry['files'])[:MAX_YARA_PATHS]
         for path in shown:
             out.append(f"    {path}")
@@ -975,12 +981,19 @@ def format_table(data):
     output.append(f"Analysis Type: {data.get('analysis_type', 'N/A')}")
     output.append(f"Input File: {data.get('input_file', 'N/A')}")
     output.append(f"Status: {data.get('status', 'N/A')}")
+    if data.get('status') == 'error':
+        # Nothing was analysed: no size, counts or completeness overview, only the reason
+        error = data.get('error') or next((r.get('error') for r in data.get('results', []) if isinstance(r, dict)), None)
+        output.append("")
+        output.append("ANALYSIS FAILED")
+        output.append("-" * 110)
+        output.append(f"Error: {error or 'Unknown error'}")
+        output.append("")
+        output.append("=" * 110)
+        return '\n'.join(output)
     output.append(f"Total Size: {data.get('total_size', '0 bytes')}")
     output.append(f"Files: {data.get('files_scanned', 0)}")
     output.append(f"Directories: {data.get('directories_scanned', 0)}")
-    if data.get('status') == 'error':
-        error = data.get('error') or next((r.get('error') for r in data.get('results', []) if isinstance(r, dict)), None)
-        output.append(f"Error: {error or 'Unknown error'}")
     output.append("")
 
     output.extend(_format_analysis_status(data))
@@ -993,16 +1006,11 @@ def format_table(data):
         output.append("-" * 110)
         output.append(f"OS Type: {sys_info.get('os_type', 'Unknown').upper()}")
         
-        if sys_info.get('hostname'):
-            output.append(f"Hostname: {sys_info['hostname']}")
-        
-        if sys_info.get('os_info'):
-            os_details = sys_info['os_info']
-            if os_details.get('name'):
-                output.append(f"OS Name: {os_details['name']}")
-            if os_details.get('version'):
-                output.append(f"OS Version: {os_details['version']}")
-        
+        os_details = sys_info.get('os_info') or {}
+        output.append(f"Hostname: {sys_info.get('hostname') or NOT_FOUND}")
+        output.append(f"OS Name: {os_details.get('name') or NOT_FOUND}")
+        output.append(f"OS Version: {os_details.get('version') or NOT_FOUND}")
+
         if sys_info.get('user_profiles'):
             users = sys_info['user_profiles']
             output.append(f"User Profiles: {len(users)} found")

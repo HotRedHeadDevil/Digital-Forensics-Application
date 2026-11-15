@@ -1,5 +1,6 @@
 # yara_scanner.py - YARA scanning module
 
+import os
 import pytsk3
 import logging
 from analysis_status import report_start, report_partial, report_failed
@@ -13,19 +14,49 @@ except ImportError:
     yara = None
     YARA_AVAILABLE = False
 
-DEFAULT_YARA_RULES_PATH = 'rules/my_rules.yar'
-MAX_FILE_SCAN_SIZE = 10 * 1024 * 1024  # 10 MB
+# Default: the whole rules folder. Every .yar/.yara file in it (also in subfolders) is loaded,
+# so rules downloaded from public repositories only need to be copied there.
+DEFAULT_YARA_RULES_PATH = 'rules'
+YARA_EXTENSIONS = ('.yar', '.yara')
+# Rules from public repositories usually describe malware and carry no severity metadata
+DEFAULT_SEVERITY = 'high'
+# Files are read and scanned in blocks, so even a multi-gigabyte file is scanned completely
+# without loading it into memory at once. Consecutive blocks overlap, so a string that lies
+# on a block boundary is still found.
+SCAN_BLOCK_SIZE = 32 * 1024 * 1024  # 32 MB
+SCAN_BLOCK_OVERLAP = 1024 * 1024    # 1 MB
+
+
+def _find_rule_files(rules_path):
+    """Returns the list of rule files: the file itself, or every rule file in a folder."""
+    if os.path.isdir(rules_path):
+        found = []
+        for root, _dirs, files in os.walk(rules_path):
+            for name in files:
+                if name.lower().endswith(YARA_EXTENSIONS):
+                    found.append(os.path.join(root, name))
+        return sorted(found)
+    return [rules_path]
+
+
+def _namespace_for(path, rules_path):
+    """Each file is compiled in its own namespace, so equal rule names in different files do not clash."""
+    base = rules_path if os.path.isdir(rules_path) else os.path.dirname(rules_path)
+    return os.path.relpath(path, base or '.').replace(os.sep, '/')
 
 
 def compile_yara_rules(rules_path=None, status=None):
-    """Compiles YARA rules from file.
-    
+    """Compiles YARA rules from a file or from every rule file in a folder.
+
+    A rule file that does not compile (for example a public rule set that needs external
+    variables) is skipped and reported as a partial result; the other files are still used.
+
     Args:
-        rules_path: Path to YARA rules file (None = use default)
-        status: Optional AnalysisStatus; receives the reason when the rules cannot be used
-        
+        rules_path: Rules file or folder (None = use default folder)
+        status: Optional AnalysisStatus; receives the reason when rules cannot be used
+
     Returns:
-        yara.Rules object or None on error
+        yara.Rules object or None when no rule file could be used
     """
     if not YARA_AVAILABLE:
         logger.error("yara-python not installed. Run: pip install yara-python. Skipping YARA scanning.")
@@ -35,38 +66,44 @@ def compile_yara_rules(rules_path=None, status=None):
 
     if rules_path is None:
         rules_path = DEFAULT_YARA_RULES_PATH
-    
-    try:
-        yara_rules = yara.compile(filepath=rules_path)
-        logger.info(f"YARA rules successfully compiled from: {rules_path}")
-        return yara_rules
-    except yara.Error as ye:
-        logger.error(f"YARA ERROR: Failed to compile rules: {ye}")
+
+    rule_files = _find_rule_files(rules_path)
+    if not rule_files:
+        report_failed(status, 'yara_scan',
+                      "No YARA rule file (.yar, .yara) found: no file was scanned",
+                      example=rules_path)
+        return None
+
+    usable = {}
+    problems = []
+    for path in rule_files:
+        try:
+            yara.compile(filepath=path)
+            usable[_namespace_for(path, rules_path)] = path
+        except Exception as e:
+            logger.error(f"YARA rules in {path} could not be used: {e}")
+            problems.append(f"{path}: {e}")
+
+    if not usable:
         report_failed(status, 'yara_scan',
                       "YARA rules could not be compiled: no file was scanned",
-                      example=f"{rules_path}: {ye}")
+                      example=problems[:3])
         return None
+    try:
+        yara_rules = yara.compile(filepaths=usable)
     except Exception as e:
-        logger.error(f"ERROR: Cannot load YARA rules from {rules_path}: {e}")
         report_failed(status, 'yara_scan',
                       "YARA rules could not be loaded: no file was scanned",
                       example=f"{rules_path}: {e}")
         return None
 
-
-def _read_file_content(fs_file, file_size):
-    """Read up to MAX_FILE_SCAN_SIZE bytes of a file.
-
-    Returns:
-        bytes, or None when the file could not be read (an error, not an empty file)
-    """
-    try:
-        if file_size > 0:
-            return fs_file.read_random(0, min(file_size, MAX_FILE_SCAN_SIZE))
-    except Exception as e:
-        logger.warning(f"Error reading file for YARA: {e}")
-        return None
-    return b''
+    logger.info(f"YARA rules compiled from {len(usable)} file(s): {', '.join(sorted(usable))}")
+    if problems:
+        report_partial(status, 'yara_scan',
+                       "Some YARA rule files could not be compiled and were skipped; "
+                       "their rules did not take part in the scan",
+                       example=problems[:3], count=len(problems))
+    return yara_rules
 
 
 def scan_file_content(yara_rules, file_content):
@@ -89,27 +126,34 @@ def scan_file_content(yara_rules, file_content):
         return None
 
 
-# Only folders that normally hold user data are scanned. System folders (/etc, /usr,
-# /var/lib, \\Windows, ...) are huge and match generic rules (IP, URL, e-mail) thousands
-# of times without telling anything about the user. Files directly in the root are scanned too.
-SCAN_PREFIXES = (
-    '/home/', '/root/', '/tmp/', '/var/tmp/', '/dev/shm/', '/var/www/', '/srv/', '/opt/', '/mnt/', '/media/',
-    '/users/', '/temp/', '/windows/temp/',
-)
+def scan_file(fs_file, file_size, yara_rules):
+    """Scan the whole file with YARA, block by block.
 
+    A rule that matches in any block is reported once. Raises when the file cannot be
+    read or YARA fails, so that the caller counts the file as not scanned instead of clean.
 
-def _is_system_path(path):
-    """True for files outside the user-data folders (these are not scanned)."""
-    lowered = path.lower()
-    if lowered.count('/') <= 1:      # file directly in the root
-        return False
-    return not lowered.startswith(SCAN_PREFIXES)
+    Returns:
+        list of yara Match objects (one per matching rule)
+    """
+    matches = {}
+    offset = 0
+    while offset < file_size:
+        length = min(SCAN_BLOCK_SIZE, file_size - offset)
+        content = fs_file.read_random(offset, length)
+        if not content:
+            raise IOError(f"file content could not be read at offset {offset}")
+        block_matches = scan_file_content(yara_rules, content)
+        if block_matches is None:
+            raise RuntimeError("YARA matching failed on this file")
+        for match in block_matches:
+            matches.setdefault(match.rule, match)
+        if offset + length >= file_size:
+            break
+        offset += length - SCAN_BLOCK_OVERLAP
+    return list(matches.values())
 
 
 _SEVERITY_ORDER = {'critical': 3, 'high': 2, 'medium': 1, 'low': 0}
-
-# Shell history files are analysed by the command rules; YARA would only repeat that
-HISTORY_FILENAMES = {'.bash_history', '.zsh_history', '.history', '.sh_history', 'consolehost_history.txt'}
 
 
 def scan_files(fs, file_list, yara_rules_path=None, status=None):
@@ -135,45 +179,29 @@ def scan_files(fs, file_list, yara_rules_path=None, status=None):
 
     logger.info("Starting YARA file scanning...")
     scanned_count = 0
-    skipped_system = 0
-    truncated_count = 0
     error_count = 0
     error_deleted_count = 0
     error_examples = []
-    truncated_examples = []
     detections = []
 
     for item in file_list:
-        if item['type'] == 'file' and item['size'] > 0 and _is_system_path(item['path']):
-            skipped_system += 1
-            continue
         if item['type'] == 'file' and item['size'] > 0:
             try:
                 fs_file = fs.open_meta(item['inode'])
-                content = _read_file_content(fs_file, item['size'])
-                if content is None:
-                    raise IOError("file content could not be read")
-                matches = scan_file_content(yara_rules, content)
-                if matches is None:
-                    raise RuntimeError("YARA matching failed on this file")
+                matches = scan_file(fs_file, item['size'], yara_rules)
                 scanned_count += 1
-
-                if item['size'] > MAX_FILE_SCAN_SIZE:
-                    truncated_count += 1
-                    if len(truncated_examples) < 3:
-                        truncated_examples.append(item['path'])
 
                 rules = []
                 for match in matches:
                     meta = match.meta or {}
                     rules.append({
                         'rule': match.rule,
-                        'severity': str(meta.get('severity', 'medium')).lower(),
-                        'description': meta.get('description', ''),
+                        'severity': str(meta.get('severity', DEFAULT_SEVERITY)).lower(),
+                        # public rule sets often have no description: fall back to the rule's tags
+                        'description': meta.get('description')
+                                       or (f"Tags: {', '.join(match.tags)}" if match.tags else ''),
+                        'source': match.namespace,
                     })
-
-                if rules and item['name'].lower() in HISTORY_FILENAMES:
-                    rules = []
 
                 if rules:
                     rules.sort(key=lambda r: -_SEVERITY_ORDER.get(r['severity'], 0))
@@ -204,16 +232,9 @@ def scan_files(fs, file_list, yara_rules_path=None, status=None):
                        f"Files that could not be read or scanned (not counted as scanned{deleted_part}); "
                        "a missing match in them means nothing",
                        example=error_examples, count=error_count)
-    if truncated_count:
-        report_partial(status, 'yara_scan',
-                       f"Files larger than {MAX_FILE_SCAN_SIZE // (1024 * 1024)} MB: only the first "
-                       f"{MAX_FILE_SCAN_SIZE // (1024 * 1024)} MB was scanned",
-                       example=truncated_examples, count=truncated_count)
     summary = {
         'total_files_scanned': scanned_count,
-        'files_skipped_system_folders': skipped_system,
         'files_with_errors': error_count,
-        'files_truncated': truncated_count,
         'files_with_matches': len(detections),
         'total_detections': len(detections),
         'detections': detections,

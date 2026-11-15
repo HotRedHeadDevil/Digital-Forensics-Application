@@ -13,6 +13,7 @@ SYSTEM_FILES = ['$MBR', '$FAT1', '$FAT2', '$OrphanFiles']
 NTFS_METAFILES = {'$AttrDef', '$BadClus', '$Bitmap', '$Boot', '$LogFile', '$MFT', '$MFTMirr',
                   '$Secure', '$UpCase', '$Volume', '$Extend'}
 DEFAULT_SECTOR_SIZE = 512
+MAX_IGNORED_PARTITION_SIZE = 2 * 1024 * 1024  # partitions up to 2 MiB without a filesystem are not reported
 MAX_RECURSION_DEPTH = 100  # safety limit against directory cycles / corrupted filesystems
 
 _FAT_FS_TYPE_NAMES = ['TSK_FS_TYPE_FAT12', 'TSK_FS_TYPE_FAT16', 'TSK_FS_TYPE_FAT32',
@@ -37,12 +38,20 @@ def _is_fat_like_filesystem(fs):
         return False
 
 
+def _format_size(size):
+    """Size for reports, e.g. '1.0 MiB' (sector size assumed to be 512 bytes)."""
+    for unit in ('B', 'KiB', 'MiB', 'GiB'):
+        if size < 1024 or unit == 'GiB':
+            return f"{size:.1f} {unit}" if unit != 'B' else f"{size} B"
+        size /= 1024
+
+
 def _partition_label(part):
     """Short description of a partition for reports, e.g. 'Linux (0x83), start sector 2048'."""
     desc = part.desc
     if isinstance(desc, bytes):
         desc = desc.decode('utf-8', 'ignore')
-    return f"{str(desc).strip() or 'unnamed'}, start sector {part.start}"
+    return f"{str(desc).strip() or 'unnamed'}, start sector {part.start}, {_format_size(part.len * DEFAULT_SECTOR_SIZE)}"
 
 
 def open_filesystem(img, status=None):
@@ -90,14 +99,19 @@ def open_filesystem(img, status=None):
                         logger.info(f"Found valid filesystem at offset: 0x{offset:X}")
                         found_partition = True
                     except Exception:
-                        unreadable_partitions.append(_partition_label(part))
                         offset = 0
+                        if part.len * sector_size <= MAX_IGNORED_PARTITION_SIZE:
+                            # e.g. the 1 MiB BIOS boot partition of a GPT disk: it holds boot
+                            # code, not a filesystem, so there is nothing to analyse in it
+                            logger.debug(f"Ignoring small partition without a filesystem: {_partition_label(part)}")
+                            continue
+                        unreadable_partitions.append(_partition_label(part))
                         continue
 
         except Exception as e:
             # Only show warning once per run
             if not _partition_warning_shown:
-                logger.warning(f"No partition table found - analyzing as raw partition image (this is normal for .dd files)")
+                logger.debug("No partition table found - analyzing as raw partition image (this is normal for .dd files)")
                 logger.debug(f"Partition detection details: {e}")
                 _partition_warning_shown = True
 
@@ -107,7 +121,7 @@ def open_filesystem(img, status=None):
     try:
         fs = pytsk3.FS_Info(img, offset=offset)
     except Exception as e:
-        logger.error(f"Cannot open filesystem: {e}")
+        logger.debug(f"Cannot open filesystem: {e}")
         report_failed(status, 'filesystem_scan', f"Cannot open filesystem: {e}")
         for label in unreadable_partitions:
             report_failed(status, 'filesystem_scan',
@@ -178,7 +192,19 @@ def scan_directory(fs, directory, current_path, visited_inodes=None, depth=0, is
             else:
                 file_info = entry.info
             
-            if not file_info or not hasattr(file_info, 'meta') or file_info.meta.addr == 0:
+            meta = getattr(file_info, 'meta', None) if file_info else None
+            if meta is None:
+                # No metadata at all. For a deleted or stale directory entry (its name is
+                # not allocated) this is normal and harmless: the inode is gone, there is
+                # no file to list. An allocated name without metadata is a real loss.
+                if getattr(entry.info.name, 'flags', 0) & pytsk3.TSK_FS_NAME_FLAG_UNALLOC:
+                    logger.debug(f"Entry {file_name} is a stale entry without metadata, skipped.")
+                else:
+                    report_partial(status, 'filesystem_scan',
+                                   "Directory entry without readable metadata was left out of the file list",
+                                   example=full_path)
+                continue
+            if meta.addr == 0:
                 logger.debug(f"Entry {file_name} has no valid FS node, skipped.")
                 continue
             
@@ -285,7 +311,7 @@ def extract_file_metadata(image_path, quick_mode=False, limit=None, status=None)
 
     fs, offset = open_filesystem(img, status)
     if fs is None:
-        return {"error": "Cannot open filesystem"}
+        return {"error": "Could not open a filesystem in the image."}
 
     try:
         root_dir = fs.open_dir(path="/")

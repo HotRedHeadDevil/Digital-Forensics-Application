@@ -55,7 +55,7 @@ def validate_image_file(filepath):
     
     _, ext = os.path.splitext(filepath.lower())
     if ext not in SUPPORTED_IMAGE_EXTENSIONS:
-        logger.warning(
+        logger.debug(
             f"Unknown extension '{ext}'. Supported: {', '.join(SUPPORTED_IMAGE_EXTENSIONS)}"
         )
     
@@ -72,6 +72,13 @@ def validate_yara_rules(filepath):
     Returns:
         tuple: (bool, str) - (is_valid, error_message)
     """
+    if os.path.isdir(filepath):
+        found = [n for _r, _d, fs in os.walk(filepath) for n in fs
+                 if os.path.splitext(n.lower())[1] in SUPPORTED_YARA_EXTENSIONS]
+        if not found:
+            return False, f"No YARA rule file {SUPPORTED_YARA_EXTENSIONS} found in folder: {filepath}"
+        return True, None
+
     is_valid, error = validate_file_exists(filepath)
     if not is_valid:
         return False, error

@@ -7,7 +7,7 @@ Automated tool for preliminary forensic data analysis - disk images and memory d
 - 🔍 **Disk Image Analysis** - Performs basic disk image analysis using `pytsk3`
 - 💾 **Memory Dump Analysis** - Analyzes selected Windows/Linux memory artifacts using Volatility 3
 - 📁 **Recursive Traversal** - Extracts metadata from all files and directories
-- 🔒 **YARA Scanning** - Scans file content using configurable YARA rules
+- 🔒 **YARA Scanning** - Scans the content of all files with own and public YARA rule sets
 - 🧠 **System Intelligence** - Extracts OS information, user profiles, command history, and selected suspicious patterns
 - 📊 **Log Analysis** - Parses supported authentication and system logs and summarizes login and IP frequency
 - 🪟 **Windows Eventlogs** - Parses selected Security and System event records
@@ -54,9 +54,14 @@ The environment does not need to be activated manually when using `uv run`.
 
 The disk analyzer uses `pytsk3` to open the image, detect a partition table or
 filesystem, and recursively extract file and directory metadata. YARA scanning
-is available as an optional additional step. Supported image and filesystem
+(all files, including shell history files) is an
+optional step that can be skipped with `--quick`. Supported image and filesystem
 formats depend on the installed `pytsk3`/The Sleuth Kit build and should be
 verified with representative test images.
+
+For Windows images the hostname and OS version are read from the registry hives
+(`SOFTWARE`, `SYSTEM`) with `python-registry` (run `uv sync` after updating).
+If a value cannot be found, the output prints `Information not found`.
 
 ```bash
 # Full disk analysis (with YARA scanning)
@@ -67,6 +72,9 @@ uv run python main.py disk image.dd --quick
 
 # Custom YARA rules
 uv run python main.py disk image.dd --yara-rules custom/rules.yar
+
+# Custom rules folder (every .yar/.yara file inside is loaded)
+uv run python main.py disk image.dd --yara-rules custom_rules/
 
 # Different output formats
 uv run python main.py disk image.dd --output json
@@ -98,7 +106,7 @@ With `--output csv` the problems are written to stderr so that stdout stays vali
 Memory analysis uses Volatility 3 and currently targets selected Windows and
 Linux memory artifacts. The available results depend on the detected operating
 system and the Volatility plugins that can be run for the image. Windows
-analysis includes system information, processes (including processes that already
+analysis includes system information (Windows version from `windows.info`; for Linux the kernel version is found by scanning the dump for the kernel banner; `Information not found` is printed when it is missing), processes (including processes that already
 exited), network connections, and command lines and console history. Linux analysis includes processes, a process tree, network
 sockets, loaded kernel modules, and recovered Bash history when the required
 kernel symbols and memory structures are available. Recovered Bash commands
@@ -202,6 +210,7 @@ ForensicAutoCLI
 ├── main.py                 # CLI interface (Click)
 ├── disk_analyzer.py        # Main disk analysis orchestrator
 ├── memory_analyzer.py      # Memory dump analysis (Volatility 3)
+├── suspicious_commands_rules.py  # Shared rules for suspicious commands (memory + disk)
 ├── filesystem_parser.py    # File system parsing
 ├── system_intelligence.py  # OS detection, user profiles, command history
 ├── log_analyzer.py         # Log file analysis (auth.log, syslog)
@@ -209,6 +218,18 @@ ForensicAutoCLI
 ├── analysis_status.py      # Tracks which parts of an analysis failed or were incomplete
 ├── output_formatter.py     # Output formatting (JSON, CSV, table)
 ├── validators.py           # Input validation
-├── rules/
-    └── my_rules.yar       # Example YARA rules
+└── rules/
+    ├── my_rules.yar       # Own YARA rules (specific test markers)
+    └── external/          # Rules downloaded from public repositories (e.g. Find_malware.yar)
 ```
+
+### Adding public YARA rules
+
+By default the whole `rules/` folder is loaded: every `.yar`/`.yara` file in it (also in
+subfolders) is compiled in its own namespace. To use a published rule set, download the
+file into `rules/external/`; no code change is needed. A file that does not compile
+(e.g. a rule set that needs external variables such as `filename`) is skipped and reported
+as `[PARTIAL]` under `YARA scan`. Rules without `severity` metadata are reported as `high` (public rule sets mostly describe malware).
+Rules are not restricted to any folder: every file of the image is scanned.
+Note: files are scanned in 32 MB blocks, so rules using `filesize` or header offsets are
+reliable only for files up to 32 MB.

@@ -66,7 +66,8 @@ def build_memory_summary(analysis_data, filepath):
         "file_size_mb": analysis_data.get('file_size_mb', 0),
         "os_type": analysis_data.get('os_type', 'unknown'),
         "os_forced": analysis_data.get('os_forced', False),
-        "hostname": analysis_data.get('hostname'),
+        "os_info": analysis_data.get('os_info') or {},
+        "system_time": analysis_data.get('system_time'),
         "status": status,
         "status_message": analysis_data.get('status_message'),
         "next_step": analysis_data.get('next_step'),
@@ -156,7 +157,7 @@ def memory(filepath, os_type, output):
 @cli.command()
 @click.argument('filepath', type=click.Path(exists=True))
 @click.option('--yara-rules', '-y', type=click.Path(exists=True), 
-              help='Path to YARA rules file (default: rules/my_rules.yar)')
+              help='YARA rules file or folder with rule files (default: the rules/ folder)')
 @click.option('--quick', is_flag=True, 
               help='Quick mode - skip YARA scanning')
 @click.option('--output', '-o', type=click.Choice(['json', 'csv', 'table'], case_sensitive=False),

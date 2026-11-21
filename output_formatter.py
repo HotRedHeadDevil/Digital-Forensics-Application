@@ -31,7 +31,8 @@ def _translate_windows_status_code(code):
         '0xC0000193': 'Account expired',
         '0xC0000234': 'Account locked out',
         '0xC0000371': 'Local account restriction',
-        '0xC000015B': 'Logon type not granted'
+        '0xC000015B': 'Logon type not granted',
+        '0xC0000380': 'Wrong PIN'
     }
     
     # Return translated message if found, otherwise return original code
@@ -162,6 +163,9 @@ def _format_csv_login_events(data):
     Returns:
         str: CSV formatted string
     """
+    if data.get('status') == 'error':
+        return (f"Analysis FAILED - nothing to export. {data.get('error') or ''} "
+                f"Use --output table or json for details.").strip()
     login_events = data.get('login_events', {})
     details = login_events.get('details', {}) if isinstance(login_events, dict) else {}
 
@@ -466,6 +470,83 @@ def format_memory_table(data):
     return '\n'.join(output)
 
 
+def _log_type_note(data):
+    """Tells when the log type was recognised from the content, not from the file name."""
+    return " (recognised from the content)" if data.get('log_type_source') == 'content' else ""
+
+
+def _log_failure_lines(data):
+    """Error output of the eventlog and logs commands: status and reason only (nothing was analysed)."""
+    return [
+        f"Status: {data.get('status', 'error')}",
+        "",
+        "ANALYSIS FAILED",
+        "-" * 110,
+        f"Error: {data.get('error') or 'Unknown error'}",
+        "",
+        "=" * 110,
+    ]
+
+
+
+_HIDDEN_INFO_ALERTS = ('failed_login_summary',)   # repeats counts already shown in the summary
+
+
+def _visible_info_alerts(alerts):
+    return [a for a in alerts.get('info', []) if a.get('type') not in _HIDDEN_INFO_ALERTS]
+
+
+def _short_time(value):
+    """2026-11-12 15:14:46.530905+00:00 -> 2026-11-12 15:14:46"""
+    text = str(value).replace('T', ' ')
+    return text[:19]
+
+
+def _failed_reason_text(attempt):
+    """Short reason of a failed logon.
+
+    "Account restriction" is a generic status; when Windows recorded a more specific
+    sub status (e.g. account disabled), that is shown instead. The raw sub status
+    stays available in the JSON output.
+    """
+    text = _translate_windows_status_code(attempt.get('failure_reason', '-'))
+    sub = attempt.get('sub_status')
+    if sub and text == 'Account restriction':
+        specific = _translate_windows_status_code(sub)
+        if specific != sub:
+            return specific
+    return text
+
+
+def _group_failed_logins(failed):
+    """Group failed attempts by (user, IP, reason): count, first and last time."""
+    groups = {}
+    for a in failed:
+        key = (a.get('user', 'Unknown'), a.get('ip_address') or 'local', _failed_reason_text(a))
+        t = str(a.get('timestamp', ''))
+        g = groups.setdefault(key, {'count': 0, 'first': t, 'last': t})
+        g['count'] += 1
+        g['first'] = min(g['first'], t)
+        g['last'] = max(g['last'], t)
+    return sorted(groups.items(), key=lambda kv: (-kv[1]['count'], kv[1]['first']))
+
+
+def _format_failed_logins_grouped(failed):
+    lines = ["", "FAILED LOGIN ATTEMPTS (grouped by user, IP address and reason):"]
+    lines.append(f"{'User':<17} {'IP Address':<15} {'Reason':<36} {'Count':<5} {'First':<16} {'Last':<16}")
+    lines.append("-" * 110)
+    groups = _group_failed_logins(failed)
+    for (user, ip, reason), g in groups[:15]:
+        if user.startswith('unknown account'):
+            user = 'unknown account'
+        lines.append(f"{user[:16]:<17} {ip[:14]:<15} {reason[:36]:<36} {g['count']:<5} "
+                     f"{_short_time(g['first'])[:16]:<16} {_short_time(g['last'])[:16]:<16}")
+    if len(groups) > 15:
+        lines.append(f"\n... and {len(groups) - 15} more groups")
+    lines.append("")
+    return lines
+
+
 def format_eventlog_table(data):
     """Format event log analysis as ASCII table.
     
@@ -482,18 +563,15 @@ def format_eventlog_table(data):
     output.append("EVENT LOG ANALYSIS SUMMARY")
     output.append("=" * 110)
     output.append(f"Input File: {data.get('input_file', 'N/A')}")
-    output.append(f"Log Type: {data.get('log_type', 'Unknown')}")
+    if data.get('status') == 'error':
+        return '\n'.join(output + _log_failure_lines(data))
+    output.append(f"Log Type: {data.get('log_type', 'Unknown')}{_log_type_note(data)}")
     output.append(f"File Size: {data.get('file_size_mb', 0):.2f} MB")
     output.append(f"Status: {data.get('status', 'N/A')}")
-    
-    if data.get('status') == 'error':
-        output.append(f"\nError: {data.get('error', 'Unknown error')}")
-        output.append("=" * 110)
-        return '\n'.join(output)
-    
     output.append(f"Total Events: {data.get('total_events', 0):,}")
     output.append(f"Events Parsed: {data.get('events_parsed', 0):,}")
     output.append("")
+    output.extend(_format_analysis_status(data))
     
     # Print security alerts if any
     if 'security_alerts' in data:
@@ -502,12 +580,17 @@ def format_eventlog_table(data):
         warning_count = alerts.get('warning_count', 0)
         info_count = alerts.get('info_count', 0)
         
-        if critical_count > 0 or warning_count > 0:
-            output.append("-" * 110)
-            output.append("SECURITY ALERTS")
-            output.append("-" * 110)
+        output.append("-" * 110)
+        output.append("SECURITY ALERTS")
+        output.append("-" * 110)
+        notices = _visible_info_alerts(alerts)
+        if critical_count == 0 and warning_count == 0 and not notices:
+            output.append("No security alerts were found.")
+            output.append("")
+        else:
             output.append(f"Critical Alerts: {critical_count}")
             output.append(f"Warnings: {warning_count}")
+            output.append(f"Notices: {len(notices)}")
             output.append("")
             
             # Show critical alerts
@@ -530,12 +613,25 @@ def format_eventlog_table(data):
                     output.append(f"  [WARNING] {alert.get('type', 'unknown').upper()}: {alert.get('message', '')}")
                     if 'details' in alert:
                         details = alert['details']
-                        for key, value in list(details.items())[:3]:  # Limit details
+                        for key, value in list(details.items())[:8]:  # Limit details
                             if isinstance(value, list):
                                 value = ', '.join(str(v) for v in value[:3])
                             output.append(f"      {key}: {value}")
                 if len(alerts.get('warnings', [])) > 10:
                     output.append(f"  ... and {len(alerts['warnings']) - 10} more warnings")
+                output.append("")
+
+            # Show notices (info level)
+            if notices:
+                output.append("NOTICES:")
+                for alert in notices[:10]:
+                    output.append(f"  [INFO] {alert.get('type', 'unknown').upper()}: {alert.get('message', '')}")
+                    for key, value in list(alert.get('details', {}).items())[:8]:
+                        if isinstance(value, list):
+                            value = ', '.join(str(v) for v in value[:5])
+                        output.append(f"      {key}: {value}")
+                if len(notices) > 10:
+                    output.append(f"  ... and {len(notices) - 10} more notices")
                 output.append("")
     
     # Print login events summary if any
@@ -547,6 +643,9 @@ def format_eventlog_table(data):
         output.append(f"Successful Logins: {login.get('successful_logins', 0)}")
         output.append(f"Failed Logins: {login.get('failed_logins', 0)}")
         output.append(f"Logoffs: {login.get('logoffs', 0)}")
+        output.append(f"System/service logons (excluded): {login.get('system_logons_excluded', 0)}")
+        if login.get('system_logoffs_excluded'):
+            output.append(f"System/service logoffs (excluded): {login['system_logoffs_excluded']}")
         output.append(f"Unique Users: {login.get('unique_users', 0)}")
         output.append(f"Unique IPs: {login.get('unique_ips', 0)}")
         output.append("")
@@ -579,43 +678,9 @@ def format_eventlog_table(data):
                 output.append(row)
             output.append("-" * 60)
         
-        # Show recent failed logins
+        # Show failed logins, grouped
         if login.get('details', {}).get('failed_logins'):
-            failed = login['details']['failed_logins']
-            if failed:
-                output.append("")
-                output.append("FAILED LOGIN ATTEMPTS:")
-                header = f"{'Timestamp':<28} {'User':<30} {'IP Address':<20} {'Reason':<30}"
-                output.append(header)
-                output.append("-" * 110)
-                for attempt in failed[:10]:  # Show last 10
-                    timestamp = str(attempt.get('timestamp', 'Unknown'))[:27]
-                    user = attempt.get('user', 'Unknown')[:29]
-                    ip = attempt.get('ip_address', '-')[:19]
-                    raw_reason = attempt.get('failure_reason', '-')
-                    reason = _translate_windows_status_code(raw_reason)[:29]
-                    row = f"{timestamp:<28} {user:<30} {ip:<20} {reason:<30}"
-                    output.append(row)
-                if len(failed) > 10:
-                    output.append(f"\n... and {len(failed) - 10} more failed attempts")
-                output.append("")
-    
-    # Print system events if any
-    if 'system_events' in data:
-        sys_events = data['system_events']
-        output.append("-" * 110)
-        output.append("SYSTEM EVENTS SUMMARY")
-        output.append("-" * 110)
-        
-        if sys_events.get('errors'):
-            output.append(f"Errors: {len(sys_events['errors'])}")
-        if sys_events.get('warnings'):
-            output.append(f"Warnings: {len(sys_events['warnings'])}")
-        if sys_events.get('service_starts'):
-            output.append(f"Service Starts: {len(sys_events['service_starts'])}")
-        if sys_events.get('service_stops'):
-            output.append(f"Service Stops: {len(sys_events['service_stops'])}")
-        output.append("")
+            output.extend(_format_failed_logins_grouped(login['details']['failed_logins']))
     
     output.append("=" * 110)
     output.append("TIP: Use --output json for complete details including all login events and timestamps")
@@ -640,18 +705,15 @@ def format_textlog_table(data):
     output.append("TEXT LOG ANALYSIS SUMMARY")
     output.append("=" * 110)
     output.append(f"Input File: {data.get('input_file', 'N/A')}")
-    output.append(f"Log Type: {data.get('log_type', 'Unknown').upper()}")
+    if data.get('status') == 'error':
+        return '\n'.join(output + _log_failure_lines(data))
+    output.append(f"Log Type: {data.get('log_type', 'Unknown').upper()}{_log_type_note(data)}")
     output.append(f"File Size: {data.get('file_size_mb', 0):.2f} MB")
     output.append(f"Status: {data.get('status', 'N/A')}")
-    
-    if data.get('status') == 'error':
-        output.append(f"\nError: {data.get('error', 'Unknown error')}")
-        output.append("=" * 110)
-        return '\n'.join(output)
-    
     output.append(f"Total Lines: {data.get('total_lines', 0):,}")
     output.append(f"Lines Parsed: {data.get('lines_parsed', 0):,}")
     output.append("")
+    output.extend(_format_analysis_status(data))
     
     # Print security alerts if any
     if 'security_alerts' in data:
@@ -660,12 +722,17 @@ def format_textlog_table(data):
         warning_count = alerts.get('warning_count', 0)
         info_count = alerts.get('info_count', 0)
         
-        if critical_count > 0 or warning_count > 0:
-            output.append("-" * 110)
-            output.append("SECURITY ALERTS")
-            output.append("-" * 110)
+        output.append("-" * 110)
+        output.append("SECURITY ALERTS")
+        output.append("-" * 110)
+        notices = _visible_info_alerts(alerts)
+        if critical_count == 0 and warning_count == 0 and not notices:
+            output.append("No security alerts were found.")
+            output.append("")
+        else:
             output.append(f"Critical Alerts: {critical_count}")
             output.append(f"Warnings: {warning_count}")
+            output.append(f"Notices: {len(notices)}")
             output.append("")
             
             # Show critical alerts
@@ -688,12 +755,25 @@ def format_textlog_table(data):
                     output.append(f"  [WARNING] {alert.get('type', 'unknown').upper()}: {alert.get('message', '')}")
                     if 'details' in alert:
                         details = alert['details']
-                        for key, value in list(details.items())[:3]:
+                        for key, value in list(details.items())[:8]:
                             if isinstance(value, list):
                                 value = ', '.join(str(v) for v in value[:5])
                             output.append(f"      {key}: {value}")
                 if len(alerts.get('warnings', [])) > 10:
                     output.append(f"  ... and {len(alerts['warnings']) - 10} more warnings")
+                output.append("")
+
+            # Show notices (info level)
+            if notices:
+                output.append("NOTICES:")
+                for alert in notices[:10]:
+                    output.append(f"  [INFO] {alert.get('type', 'unknown').upper()}: {alert.get('message', '')}")
+                    for key, value in list(alert.get('details', {}).items())[:8]:
+                        if isinstance(value, list):
+                            value = ', '.join(str(v) for v in value[:5])
+                        output.append(f"      {key}: {value}")
+                if len(notices) > 10:
+                    output.append(f"  ... and {len(notices) - 10} more notices")
                 output.append("")
     
     # Print login events summary if any

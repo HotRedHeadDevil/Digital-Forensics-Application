@@ -264,6 +264,13 @@ def _print_incomplete_warnings(analysis_status, error=None):
     click.echo("Use --output json or --output table for the details.", err=True)
 
 
+def _log_status(analysis_status):
+    """Overall status of an eventlog/logs analysis: completed only when no part was left out."""
+    if not analysis_status or analysis_status.get('overall') == 'complete':
+        return "completed"
+    return "completed_with_warnings"
+
+
 @cli.command()
 @click.argument('filepath', type=click.Path(exists=True))
 @click.option('--output', '-o', type=click.Choice(['json', 'csv', 'table'], case_sensitive=False),
@@ -271,7 +278,7 @@ def _print_incomplete_warnings(analysis_status, error=None):
 def eventlog(filepath, output):
     """Parses selected Windows event records.
     
-    FILEPATH: Path to eventlog file (Security.evtx, System.evtx)
+    FILEPATH: Path to eventlog file (Security.evtx)
     """
     click.echo(f"Analyzing eventlog: {os.path.basename(filepath)}")
     
@@ -280,13 +287,15 @@ def eventlog(filepath, output):
     
     # Parse the event log
     analysis_data = parse_single_event_log(filepath)
+    analysis_status = analysis_data.pop('analysis_status', None)
     
     if "error" in analysis_data:
         summary = {
             "analysis_type": "event_log",
             "input_file": filepath,
             "status": "error",
-            "error": analysis_data["error"]
+            "error": analysis_data["error"],
+            "analysis_status": analysis_status
         }
     else:
         log_type = analysis_data.get('log_type', 'unknown')
@@ -295,8 +304,10 @@ def eventlog(filepath, output):
             "analysis_type": "event_log",
             "input_file": filepath,
             "log_type": log_type,
+            "log_type_source": analysis_data.get('log_type_source', 'file name'),
             "file_size_mb": analysis_data.get('file_size_mb', 0),
-            "status": "completed",
+            "status": _log_status(analysis_status),
+            "analysis_status": analysis_status,
             "total_events": analysis_data.get('total_events', 0),
             "events_parsed": analysis_data.get('events_parsed', 0)
         }
@@ -320,6 +331,11 @@ def eventlog(filepath, output):
                 'successful_logins': len(login_events.get('successful_logins', [])),
                 'failed_logins': len(login_events.get('failed_logins', [])),
                 'logoffs': len(login_events.get('logoffs', [])),
+                'system_logons_excluded': login_events.get('system_logons_excluded', 0),
+                'system_logoffs_excluded': login_events.get('system_logoffs_excluded', 0),
+                'system_accounts_excluded': dict(login_events.get('system_accounts_excluded', {})),
+                'logon_types': dict(sorted(login_events.get('logon_types', {}).items(),
+                                           key=lambda x: x[1], reverse=True)),
                 'unique_users': len(login_events.get('user_frequency', {})),
                 'unique_ips': len(login_events.get('ip_frequency', {})),
                 'top_users': sorted(
@@ -336,12 +352,12 @@ def eventlog(filepath, output):
                     'logoffs': login_events.get('logoffs', [])
                 }
             }
-        
-        # Add system events if this is a System log
-        if 'system_events' in analysis_data:
-            summary['system_events'] = analysis_data['system_events']
     
     print_output(summary, format_type=output)
+
+    # CSV lists only login events, so problems of the analysis go to stderr
+    if output.lower() == 'csv':
+        _print_incomplete_warnings(analysis_status, analysis_data.get('error'))
 
 @cli.command()
 @click.argument('filepath', type=click.Path(exists=True))
@@ -358,13 +374,15 @@ def logs(filepath, output):
     
     # Parse the log file
     analysis_data = parse_standalone_log(filepath)
+    analysis_status = analysis_data.pop('analysis_status', None)
     
     if "error" in analysis_data:
         summary = {
             "analysis_type": "text_log",
             "input_file": filepath,
             "status": "error",
-            "error": analysis_data["error"]
+            "error": analysis_data["error"],
+            "analysis_status": analysis_status
         }
     else:
         log_type = analysis_data.get('log_type', 'unknown')
@@ -373,8 +391,10 @@ def logs(filepath, output):
             "analysis_type": "text_log",
             "input_file": filepath,
             "log_type": log_type,
+            "log_type_source": analysis_data.get('log_type_source', 'file name'),
             "file_size_mb": analysis_data.get('file_size_mb', 0),
-            "status": "completed",
+            "status": _log_status(analysis_status),
+            "analysis_status": analysis_status,
             "total_lines": analysis_data.get('total_lines', 0),
             "lines_parsed": analysis_data.get('lines_parsed', 0)
         }
@@ -422,6 +442,10 @@ def logs(filepath, output):
             summary['syslog_events'] = analysis_data['syslog_events']
     
     print_output(summary, format_type=output)
+
+    # CSV lists only login events, so problems of the analysis go to stderr
+    if output.lower() == 'csv':
+        _print_incomplete_warnings(analysis_status, analysis_data.get('error'))
 
 if __name__ == '__main__':
     cli()

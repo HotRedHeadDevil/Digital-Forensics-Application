@@ -12,6 +12,7 @@ Automated tool for preliminary forensic data analysis - disk images and memory d
 - 📊 **Log Analysis** - Parses supported authentication and system logs and summarizes login and IP frequency
 - 🪟 **Windows Eventlogs** - Parses selected Security and System event records
 - 🌐 **Network Intelligence** - Extracts network-related events and identifies potential brute-force patterns
+- ⏱️ **Brute-force detection with a time window** - failed logins from one source (IP, or the local machine when an event has no remote address) are counted within a 10-minute window: 3+ attempts = warning, 5+ = critical (same thresholds for Linux logs and EVTX; constants `BRUTE_FORCE_*` in `log_analyzer.py`). 3 failed attempts on a privileged account (admin, administrator, root) within the window are critical from any source. Sources that fail on 2+ different days without ever forming a burst get an info-level notice (`repeated_failed_logins`). For Windows Security logs, successful logons/logoffs of built-in system accounts (SYSTEM, LOCAL/NETWORK SERVICE, DWM-n, UMFD-n, machine accounts) are only counted (`System/service logons (excluded)`), failed logons of the same accounts are always kept; the table output shows failed attempts grouped by user, IP and reason. The section SECURITY ALERTS is always shown; when nothing is found it says "No security alerts were found."
 - 🔐 **Login Tracking** - Summarizes successful/failed logins, SSH connections, and sudo commands
 - ⚡ **Quick Mode** - Analysis without YARA scanning
 - 📊 **Multiple Output Formats** - JSON, CSV, and table formats
@@ -156,21 +157,26 @@ uv run python main.py memory dump.vmem --output table
 
 ### Eventlog Analysis
 
-The eventlog command parses selected Windows EventLog records, including
-login, logoff, security, and system events.
+The eventlog command analyses the Windows Security log (logins, failed logins, logoffs).
+Other logs (System, Application) are only read and counted; supporting them is a future extension.
 
 ```bash
 # Analyze Windows Security log
 uv run python main.py eventlog Security.evtx
-
-# Analyze Windows System log
-uv run python main.py eventlog System.evtx
 
 # Output formats
 uv run python main.py eventlog Security.evtx --output json
 uv run python main.py eventlog Security.evtx --output csv
 uv run python main.py eventlog Security.evtx --output table
 ```
+
+The log type is read from the records (their channel), with the file name as a
+fallback, so a renamed file is still recognised; only the Security log is analysed,
+other logs are only counted. Like the disk and memory analyses, the result reports which parts were
+complete (`Event log file`, `Event records`, `Event analysis`): records that could not be
+parsed, damaged or missing chunks (truncated copy), and a log that was not analysed are
+shown as `[PARTIAL]` / `[NOT RUN]` and the status is `completed_with_warnings`. A file that
+is not an EVTX log ends with `Status: error` and the reason.
 
 ### Text Log Analysis (Linux)
 
@@ -189,6 +195,15 @@ uv run python main.py logs auth.log --output json
 uv run python main.py logs auth.log --output csv
 uv run python main.py logs auth.log --output table
 ```
+
+The log type is taken from the file name (`auth.log`/`secure`, `syslog`/`messages`);
+when the name says nothing, it is recognised from the lines (sshd/sudo/PAM lines mean an
+authentication log, other syslog-format lines a system log). Other logs (for example
+`kern.log` or `access.log`) are only counted and reported as
+`[NOT RUN] Log analysis`. Lines that look like a login or sudo event but do not match the
+expected format, and lines with invalid characters, are reported under `Log lines` as
+`[PARTIAL]` with examples. Binary, gzip-compressed and empty files end with
+`Status: error` and the reason. With `--output csv` the problems are written to stderr.
 
 ### Verbosity Levels
 

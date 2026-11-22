@@ -872,31 +872,6 @@ def format_textlog_table(data):
                     output.append(f"\n... and {len(sudo) - 10} more sudo commands")
                 output.append("")
     
-    # Print syslog events if any
-    if 'syslog_events' in data:
-        sys_events = data['syslog_events']
-        output.append("-" * 110)
-        output.append("SYSTEM LOG EVENTS SUMMARY")
-        output.append("-" * 110)
-        output.append(f"Service Starts: {sys_events.get('service_starts', 0)}")
-        output.append(f"Service Stops: {sys_events.get('service_stops', 0)}")
-        output.append(f"Errors: {sys_events.get('errors', 0)}")
-        output.append(f"Network Events: {sys_events.get('network_events', 0)}")
-        output.append(f"Unique IPs: {sys_events.get('unique_ips', 0)}")
-        output.append("")
-        
-        if sys_events.get('top_ips'):
-            output.append("TOP IPs IN NETWORK EVENTS:")
-            for ip in sys_events['top_ips'][:10]:
-                output.append(f"  - {ip}")
-            output.append("")
-        
-        if sys_events.get('sample_errors'):
-            output.append("SAMPLE ERRORS:")
-            for i, error in enumerate(sys_events['sample_errors'][:5], 1):
-                output.append(f"  {i}. {error[:100]}...")
-            output.append("")
-    
     output.append("=" * 110)
     output.append("TIP: Use --output json for complete details including all log entries")
     output.append("=" * 110)

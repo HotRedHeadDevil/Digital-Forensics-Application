@@ -436,10 +436,6 @@ def logs(filepath, output):
                     'sudo_commands': login_events.get('sudo_commands', [])
                 }
             }
-        
-        # Add syslog events if available
-        if 'syslog_events' in analysis_data:
-            summary['syslog_events'] = analysis_data['syslog_events']
     
     print_output(summary, format_type=output)
 

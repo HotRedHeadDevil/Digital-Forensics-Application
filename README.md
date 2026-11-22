@@ -9,8 +9,8 @@ Automated tool for preliminary forensic data analysis - disk images and memory d
 - 📁 **Recursive Traversal** - Extracts metadata from all files and directories
 - 🔒 **YARA Scanning** - Scans the content of all files with own and public YARA rule sets
 - 🧠 **System Intelligence** - Extracts OS information, user profiles, command history, and selected suspicious patterns
-- 📊 **Log Analysis** - Parses supported authentication and system logs and summarizes login and IP frequency
-- 🪟 **Windows Eventlogs** - Parses selected Security and System event records
+- 📊 **Log Analysis** - Analyses Linux authentication logs (logins, failed logins, sudo) and summarizes login and IP frequency
+- 🪟 **Windows Eventlogs** - Analyses the Windows Security log (logins, failed logins, logoffs)
 - 🌐 **Network Intelligence** - Extracts network-related events and identifies potential brute-force patterns
 - ⏱️ **Brute-force detection with a time window** - failed logins from one source (IP, or the local machine when an event has no remote address) are counted within a 10-minute window: 3+ attempts = warning, 5+ = critical (same thresholds for Linux logs and EVTX; constants `BRUTE_FORCE_*` in `log_analyzer.py`). 3 failed attempts on a privileged account (admin, administrator, root) within the window are critical from any source. Sources that fail on 2+ different days without ever forming a burst get an info-level notice (`repeated_failed_logins`). For Windows Security logs, successful logons/logoffs of built-in system accounts (SYSTEM, LOCAL/NETWORK SERVICE, DWM-n, UMFD-n, machine accounts) are only counted (`System/service logons (excluded)`), failed logons of the same accounts are always kept; the table output shows failed attempts grouped by user, IP and reason. The section SECURITY ALERTS is always shown; when nothing is found it says "No security alerts were found."
 - 🔐 **Login Tracking** - Summarizes successful/failed logins, SSH connections, and sudo commands
@@ -180,15 +180,13 @@ is not an EVTX log ends with `Status: error` and the reason.
 
 ### Text Log Analysis (Linux)
 
-The text log command supports the authentication and system log patterns
-implemented in `log_analyzer.py`, such as `auth.log` and `syslog`.
+The text log command analyses authentication logs such as `auth.log` or `secure`
+(implemented in `log_analyzer.py`). Other logs are only read and counted; supporting
+them is a future extension.
 
 ```bash
 # Analyze authentication log
 uv run python main.py logs auth.log
-
-# Analyze system log
-uv run python main.py logs syslog
 
 # Output formats
 uv run python main.py logs auth.log --output json
@@ -196,10 +194,9 @@ uv run python main.py logs auth.log --output csv
 uv run python main.py logs auth.log --output table
 ```
 
-The log type is taken from the file name (`auth.log`/`secure`, `syslog`/`messages`);
-when the name says nothing, it is recognised from the lines (sshd/sudo/PAM lines mean an
-authentication log, other syslog-format lines a system log). Other logs (for example
-`kern.log` or `access.log`) are only counted and reported as
+The log type is taken from the file name (`auth.log`/`secure`); when the name says
+nothing, it is recognised from the lines (sshd/sudo/PAM lines mean an authentication log).
+Other logs (for example `syslog`, `kern.log` or `access.log`) are only counted and reported as
 `[NOT RUN] Log analysis`. Lines that look like a login or sudo event but do not match the
 expected format, and lines with invalid characters, are reported under `Log lines` as
 `[PARTIAL]` with examples. Binary, gzip-compressed and empty files end with
@@ -228,7 +225,7 @@ ForensicAutoCLI
 ├── suspicious_commands_rules.py  # Shared rules for suspicious commands (memory + disk)
 ├── filesystem_parser.py    # File system parsing
 ├── system_intelligence.py  # OS detection, user profiles, command history
-├── log_analyzer.py         # Log file analysis (auth.log, syslog)
+├── log_analyzer.py         # Log file analysis (auth.log)
 ├── yara_scanner.py         # YARA scanning engine
 ├── analysis_status.py      # Tracks which parts of an analysis failed or were incomplete
 ├── output_formatter.py     # Output formatting (JSON, CSV, table)

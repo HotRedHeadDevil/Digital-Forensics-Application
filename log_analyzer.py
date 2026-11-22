@@ -672,14 +672,6 @@ def parse_standalone_log(filepath):
             'ip_frequency': defaultdict(int)
         }
 
-        syslog_events = {
-            'service_starts': [],
-            'service_stops': [],
-            'errors': [],
-            'network_events': [],
-            'ip_addresses': set()
-        }
-
         # sshd writes "Invalid user X" once per connection and then a "Failed password for
         # invalid user X" line for every attempt. Connections that have the latter are
         # counted from those lines only, so each attempt is counted exactly once.
@@ -790,33 +782,6 @@ def parse_standalone_log(filepath):
                             })
                         else:
                             _note_unparsed(status, "a sudo command", line)
-
-                # Parse syslog/messages
-                elif result['log_type'] == 'system':
-                    # Service started
-                    if 'started' in line.lower() or 'starting' in line.lower():
-                        syslog_events['service_starts'].append(line)
-
-                    # Service stopped
-                    elif 'stopped' in line.lower() or 'stopping' in line.lower():
-                        syslog_events['service_stops'].append(line)
-
-                    # Errors
-                    elif 'error' in line.lower() or 'fail' in line.lower():
-                        syslog_events['errors'].append(line)
-
-                    # Extract IP addresses
-                    ip_matches = re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', line)
-                    for ip in ip_matches:
-                        # Filter out invalid IPs
-                        parts = ip.split('.')
-                        if all(0 <= int(p) <= 255 for p in parts):
-                            if ip not in ['0.0.0.0', '127.0.0.1', '255.255.255.255']:
-                                syslog_events['ip_addresses'].add(ip)
-                                syslog_events['network_events'].append({
-                                    'ip': ip,
-                                    'log_line': line
-                                })
     except Exception as e:
         logger.error(f"Error parsing log file {filepath}: {e}")
         report_failed(status, 'lines', f"The log could not be read: {e}")
@@ -830,25 +795,15 @@ def parse_standalone_log(filepath):
         result['login_events'] = login_events
         result['security_alerts'] = _detect_security_threats_textlog(login_events)
 
-    elif result['log_type'] == 'system':
-        syslog_events['ip_addresses'] = list(syslog_events['ip_addresses'])
-        result['syslog_events'] = {
-            'service_starts': len(syslog_events['service_starts']),
-            'service_stops': len(syslog_events['service_stops']),
-            'errors': len(syslog_events['errors']),
-            'network_events': len(syslog_events['network_events']),
-            'unique_ips': len(syslog_events['ip_addresses']),
-            'top_ips': syslog_events['ip_addresses'][:20],
-            'sample_errors': syslog_events['errors'][:10]
-        }
     elif result['log_type'] == 'unknown':
         report_not_run(status, 'analysis',
-                       "Log type not recognised from the file name or the lines (supported: "
-                       "authentication logs such as auth.log, secure and system logs such as "
-                       "syslog, messages): lines were only counted")
+                       "Log type not recognised from the file name or the lines (only "
+                       "authentication logs such as auth.log or secure are analysed): "
+                       "lines were only counted")
     else:
         report_not_run(status, 'analysis',
-                       f"No analysis rules for {result['log_type']} logs: lines were only counted")
+                       f"Only authentication logs are analysed (this is a '{result['log_type']}' log): "
+                       "lines were only counted")
 
     logger.info(f"Parsed {result['lines_parsed']} out of {result['total_lines']} lines from {filepath}")
     result['analysis_status'] = status.to_dict()
@@ -876,8 +831,6 @@ def _detect_security_threats_textlog(login_events):
     # Check for failed login attempts
     if failed_logins:
         # First, identify invalid user attempts
-        invalid_users = [e for e in failed_logins
-                         if e.get('invalid_user') or e.get('reason') == 'invalid_user']
         
         # Group by source IP; every attempt counts once (one failed_logins entry each)
         failed_by_ip = defaultdict(list)
@@ -905,32 +858,6 @@ def _detect_security_threats_textlog(login_events):
                 repeated = _repeated_attempts_alert(events, text, ip)
                 if repeated:
                     alerts['info'].append(repeated)
-
-        # Check for invalid user attempts (reported separately)
-        if invalid_users:
-            alerts['warnings'].append({
-                'type': 'invalid_user_attempts',
-                'severity': 'warning',
-                'message': f"Attempts to login with invalid usernames ({len(invalid_users)} attempts)",
-                'details': {
-                    'attempt_count': len(invalid_users),
-                    'usernames': list(set(e.get('user', 'unknown') for e in invalid_users))[:10],
-                    'source_ips': list(set(e.get('ip_address', '-') for e in invalid_users))
-                }
-            })
-    
-    # Check for root logins
-    for event in successful_logins:
-        if event.get('user') == 'root':
-            alerts['warnings'].append({
-                'type': 'root_login',
-                'severity': 'warning',
-                'message': f"Root user login from IP {event.get('ip_address', 'unknown')}",
-                'details': {
-                    'ip_address': event.get('ip_address', 'unknown'),
-                    'method': event.get('method', 'unknown')
-                }
-            })
     
     # Summary info
     if failed_logins:

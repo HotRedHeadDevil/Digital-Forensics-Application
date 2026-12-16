@@ -710,6 +710,8 @@ def parse_standalone_log(filepath):
                                 'user': user,
                                 'ip_address': ip,
                                 'method': 'publickey' if 'publickey' in line else 'password',
+                                'timestamp': line_raw or 'unknown',
+                                'time': line_iso,
                                 'service': 'ssh',
                                 'log_line': line
                             })
@@ -778,6 +780,8 @@ def parse_standalone_log(filepath):
                             login_events['sudo_commands'].append({
                                 'user': user,
                                 'command': command.strip(),
+                                'timestamp': line_raw or 'unknown',
+                                'time': line_iso,
                                 'log_line': line
                             })
                         else:

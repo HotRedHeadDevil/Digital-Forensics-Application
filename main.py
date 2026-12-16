@@ -137,7 +137,7 @@ def memory(filepath, os_type, output):
         click.echo(json.dumps({"error": f"Memory analysis is unavailable: {e}"}, indent=4), err=True)
         sys.exit(1)
     
-    click.echo(f"Analyzing memory dump: {os.path.basename(filepath)}")
+    click.echo(f"Analyzing memory dump: {os.path.basename(filepath)}", err=True)
     
     # Analyze memory dump
     analysis_data = analyze_memory_dump(filepath, os_type=os_type.lower() if os_type else None)
@@ -184,7 +184,7 @@ def disk(filepath, yara_rules, quick, output):
             click.echo(json.dumps({"error": error}, indent=4), err=True)
             return
     
-    click.echo(f"Analyzing disk image: {os.path.basename(filepath)}")
+    click.echo(f"Analyzing disk image: {os.path.basename(filepath)}", err=True)
     
     analysis_data = analyze_disk_image(filepath, quick_mode=quick, yara_rules_path=yara_rules)
     
@@ -280,7 +280,7 @@ def eventlog(filepath, output):
     
     FILEPATH: Path to eventlog file (Security.evtx)
     """
-    click.echo(f"Analyzing eventlog: {os.path.basename(filepath)}")
+    click.echo(f"Analyzing eventlog: {os.path.basename(filepath)}", err=True)
     
     # Import eventlog parsing function
     from log_analyzer import parse_single_event_log
@@ -367,7 +367,7 @@ def logs(filepath, output):
     """Parses supported Linux/Unix text logs.
     FILEPATH: Path to a log file (auth.log, syslog).
     """
-    click.echo(f"Analyzing log file: {os.path.basename(filepath)}")
+    click.echo(f"Analyzing log file: {os.path.basename(filepath)}", err=True)
     
     # Import log parsing function
     from log_analyzer import parse_standalone_log

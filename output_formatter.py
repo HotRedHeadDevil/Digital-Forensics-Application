@@ -102,7 +102,7 @@ def _format_csv_disk_image(data, analysis_type):
     fieldnames = ['name', 'path', 'type', 'size', 'inode', 'm_time', 'a_time', 'c_time', 'e_time', 'yara_matches']
 
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore')
+    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore', lineterminator='\n')
     writer.writeheader()
     
     for item in results:
@@ -141,7 +141,7 @@ def _format_csv_memory(data):
     fieldnames = ['pid', 'ppid', 'name', 'threads', 'handles']
 
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore')
+    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore', lineterminator='\n')
     writer.writeheader()
 
     for proc in processes:
@@ -178,7 +178,10 @@ def _format_csv_login_events(data):
         row = dict(event)
         row['status'] = 'failed'
         rows.append(row)
-
+    for event in details.get('sudo_commands', []):
+        row = dict(event)
+        row['status'] = 'sudo'
+        rows.append(row)
     if not rows:
         return "No login events to export as CSV. Try --output json for full details."
 
@@ -189,7 +192,7 @@ def _format_csv_login_events(data):
                 fieldnames.append(key)
 
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore')
+    writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore', lineterminator='\n')
     writer.writeheader()
     writer.writerows(rows)
 
